@@ -1442,8 +1442,10 @@ mod tests {
             tools: vec![wire.clone()],
             ..Default::default()
         };
-        let mut request = pb::AgentRunRequest::default();
-        request.mcp_tools = Some(Default::default());
+        let mut request = pb::AgentRunRequest {
+            mcp_tools: Some(Default::default()),
+            ..Default::default()
+        };
         request.mcp_tools.as_mut().unwrap().mcp_tools.push(wire);
         assert_eq!(dynamic_mcp(&request, &context).unwrap().len(), 1);
         context.tools[0].description.push_str("different");
