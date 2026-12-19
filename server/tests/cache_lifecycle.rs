@@ -35,11 +35,14 @@ async fn evicted_conversation_restores_from_imported_checkpoint() {
         .unwrap()
         .is_none());
 
-    store
+    let restored_checkpoint = store
         .import_checkpoint(&conversation_id, &messages)
         .await
         .unwrap();
-    let restored = store.load_current_messages(&conversation_id).await.unwrap();
+    let restored = store
+        .load_checkpoint_messages(restored_checkpoint)
+        .await
+        .unwrap();
     assert_eq!(restored, messages);
 }
 
