@@ -8,10 +8,33 @@ use crate::{
 
 use super::{now_ms, Store};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ContextUsageAnchor {
-    pub(crate) context_input_tokens: u64,
-    pub(crate) message_count: usize,
+/// Detailed logging captures full prompts and responses, so forgotten opt-ins expire.
+pub const DEFAULT_DETAILED_LOGGING_TTL_MS: i64 = 7 * 86_400_000;
+
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn detailed_logging_active(
+    value_json: &str,
+    updated_at_ms: i64,
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Result<bool> {
+    let enabled: bool = serde_json::from_str(value_json)?;
+    if !enabled {
+        return Ok(false);
+    }
+    Ok(max_age_ms <= 0 || now_ms.saturating_sub(updated_at_ms) < max_age_ms)
 }
 
 #[derive(Clone, Debug)]
@@ -44,12 +67,17 @@ impl BufferedLlmChunk {
 
 impl Store {
     pub async fn detailed_logging(&self) -> Result<bool> {
-        let value: String = sqlx::query_scalar(
-            "SELECT value_json FROM service_settings WHERE setting_key = 'llm_detailed_logging'",
+        let (value, updated_at_ms): (String, i64) = sqlx::query_as(
+            "SELECT value_json, updated_at_ms FROM service_settings WHERE setting_key = 'llm_detailed_logging'",
         )
         .fetch_one(&self.pool)
         .await?;
-        Ok(serde_json::from_str(&value)?)
+        detailed_logging_active(
+            &value,
+            updated_at_ms,
+            now_ms(),
+            DEFAULT_DETAILED_LOGGING_TTL_MS,
+        )
     }
 
     pub async fn set_detailed_logging(&self, enabled: bool) -> Result<()> {
@@ -105,24 +133,30 @@ impl Store {
         body: &serde_json::Value,
         detailed: bool,
     ) -> Result<()> {
-        let body_json = serde_json::to_string(body)?;
-        let headers_json = detailed
-            .then(|| serde_json::to_string(headers))
-            .transpose()?;
+        let (body_json, headers_json, byte_count) = if detailed {
+            let body_json = serde_json::to_string(body)?;
+            let headers_json = serde_json::to_string(headers)?;
+            let byte_count = body_json.len() as i64;
+            (Some(body_json), Some(headers_json), byte_count)
+        } else {
+            let mut counter = ByteCounter(0);
+            serde_json::to_writer(&mut counter, body)?;
+            (None, None, counter.0 as i64)
+        };
         let _write = self.writes.lock().await;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if detailed {
+        if let (Some(body_json), Some(headers_json)) = (body_json, headers_json) {
             sqlx::query("INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
                 .bind(call_id)
                 .bind(headers_json)
-                .bind(&body_json)
-                .bind(body_json.len() as i64)
+                .bind(body_json)
+                .bind(byte_count)
                 .bind(call_id)
                 .execute(&mut *transaction)
                 .await?;
         }
         sqlx::query("UPDATE llm_calls SET request_bytes = ? WHERE call_id = ?")
-            .bind(body_json.len() as i64)
+            .bind(byte_count)
             .bind(call_id)
             .execute(&mut *transaction)
             .await?;
@@ -270,37 +304,6 @@ impl Store {
             .execute(&self.pool)
             .await?;
         Ok(())
-    }
-
-    pub(crate) async fn latest_context_usage(
-        &self,
-        conversation_id: &str,
-    ) -> Result<Option<ContextUsageAnchor>> {
-        let row = sqlx::query(
-            "SELECT usage_json, message_count FROM llm_calls
-             WHERE conversation_id = ?
-               AND json_extract(usage_json, '$.context_input_tokens') IS NOT NULL
-             ORDER BY created_at_ms DESC, rowid DESC
-             LIMIT 1",
-        )
-        .bind(conversation_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let usage: Usage = serde_json::from_str(row.try_get("usage_json")?)?;
-        let Some(context_input_tokens) = usage.context_input_tokens else {
-            return Ok(None);
-        };
-        let message_count = row.try_get::<i64, _>("message_count")?;
-        let Ok(message_count) = usize::try_from(message_count) else {
-            return Ok(None);
-        };
-        Ok(Some(ContextUsageAnchor {
-            context_input_tokens,
-            message_count,
-        }))
     }
 
     pub async fn llm_calls(&self, limit: i64) -> Result<Vec<LlmCallSummary>> {
@@ -459,64 +462,52 @@ mod tests {
         assert_eq!(overview.metrics.successful_calls, 1);
     }
 
+    #[test]
+    fn detailed_logging_expires_after_ttl() {
+        let now = 10 * 86_400_000;
+        assert!(!detailed_logging_active("false", now, now, DEFAULT_DETAILED_LOGGING_TTL_MS).unwrap());
+        assert!(detailed_logging_active("true", now - 1_000, now, DEFAULT_DETAILED_LOGGING_TTL_MS).unwrap());
+        assert!(!detailed_logging_active(
+            "true",
+            now - DEFAULT_DETAILED_LOGGING_TTL_MS,
+            now,
+            DEFAULT_DETAILED_LOGGING_TTL_MS
+        )
+        .unwrap());
+    }
+
     #[tokio::test]
-    async fn latest_context_usage_follows_conversation_chronology() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::connect(&format!(
-            "sqlite://{}",
-            directory.path().join("test.db").display()
-        ))
-        .await
-        .unwrap();
-
-        for (call_id, model_id, context_input_tokens, message_count) in [
-            ("call-a-1", "model-a", 100_u64, 3_usize),
-            ("call-b", "model-b", 200_u64, 5_usize),
-            ("call-a-2", "model-a", 300_u64, 7_usize),
-        ] {
-            store
-                .start_llm_call(&NewLlmCall {
-                    call_id: call_id.into(),
-                    run_id: format!("run-{call_id}"),
-                    conversation_id: "conversation".into(),
-                    provider_call_index: 0,
-                    model_hash: model_id.into(),
-                    provider_type: ProviderType::Plugin,
-                    provider_url: "plugin://test".into(),
-                    request_type: ProviderType::Plugin,
-                    request_url: "plugin://test".into(),
-                    model_id: model_id.into(),
-                    display_name: model_id.into(),
-                    reasoning_effort: None,
-                    fast: false,
-                    message_count,
-                    tool_count: 0,
-                    detailed: false,
-                })
-                .await
-                .unwrap();
-            store
-                .record_llm_usage(
-                    call_id,
-                    Usage {
-                        input_tokens: Some(context_input_tokens),
-                        context_input_tokens: Some(context_input_tokens),
-                        output_tokens: Some(10),
-                        total_tokens: Some(context_input_tokens + 10),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-        }
-
-        assert_eq!(
-            store.latest_context_usage("conversation").await.unwrap(),
-            Some(ContextUsageAnchor {
-                context_input_tokens: 300,
-                message_count: 7,
+    async fn non_detailed_request_records_bytes_without_body_row() {
+        let store = Store::connect_lite().await.unwrap();
+        let body = serde_json::json!({"messages": [{"role": "user", "content": "hello"}]});
+        let expected_bytes = serde_json::to_string(&body).unwrap().len() as i64;
+        store
+            .start_llm_call(&NewLlmCall {
+                call_id: "summary-only".into(),
+                run_id: "run".into(),
+                conversation_id: "conversation".into(),
+                provider_call_index: 0,
+                model_hash: "model".into(),
+                provider_type: ProviderType::OpenAi,
+                provider_url: "http://127.0.0.1".into(),
+                request_type: ProviderType::OpenAi,
+                request_url: "http://127.0.0.1".into(),
+                model_id: "gpt-test".into(),
+                display_name: "GPT Test".into(),
+                reasoning_effort: None,
+                fast: false,
+                message_count: 1,
+                tool_count: 0,
+                detailed: false,
             })
-        );
-        assert_eq!(store.latest_context_usage("other").await.unwrap(), None);
+            .await
+            .unwrap();
+        store
+            .record_llm_request("summary-only", &serde_json::json!({}), &body, false)
+            .await
+            .unwrap();
+        let summary = store.llm_call("summary-only").await.unwrap().unwrap();
+        assert_eq!(summary.request_bytes, Some(expected_bytes));
+        assert!(store.llm_call_request("summary-only").await.unwrap().is_none());
     }
 }

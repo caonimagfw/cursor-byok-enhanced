@@ -10,10 +10,11 @@ use crate::{
         ToolRoundId, Usage,
     },
     provider::Provider,
-    store::{ContextUsageAnchor, RunStatus, Store},
+    store::{RunStatus, Store},
 };
 
 use super::{
+    compaction::ContextUsageAnchor,
     consume_model_cycle,
     model_retry::{should_retry, MODEL_RETRY_DELAY},
     CommitBarrier, CommitCause, MessagesCommitted, RunCommand, RunEvent, RunFailure, RunOutcome,
@@ -98,14 +99,8 @@ impl RunEngine {
         cancellation: &CancellationToken,
     ) -> (RunOutcome, Option<Usage>) {
         let mut usage = None;
-        let mut context_usage_anchor = match self
-            .store
-            .latest_context_usage(prepared.conversation_id.as_str())
-            .await
-        {
-            Ok(anchor) => anchor,
-            Err(error) => return (RunOutcome::Failed(error.into()), usage),
-        };
+        // Stored usage has no verifiable message prefix and may belong to a summary or another model.
+        let mut context_usage_anchor = None;
         tracing::info!(
             checkpoint_id = checkpoint.0,
             "Run claimed conversation ownership"
@@ -181,24 +176,46 @@ impl RunEngine {
         // per run. A second refusal after compacting means the current input
         // itself does not fit, and compacting again would only destroy history.
         let mut overflow_compacted = false;
+        let mut compacted_since_model_success = false;
         'model: loop {
             if cancellation.is_cancelled() {
                 return (RunOutcome::Cancelled, usage);
             }
             let messages = match self.store.load_checkpoint_messages(checkpoint).await {
-                Ok(messages) => crate::model::project_request_context_once(
-                    &messages,
-                    prepared.request_context_override.as_deref(),
-                ),
+                Ok(messages) => messages,
                 Err(error) => return (RunOutcome::Failed(error.into()), usage),
             };
-            let history = match crate::model::project_messages(&messages) {
+            let projected_messages = crate::model::project_request_context_once(
+                &messages,
+                prepared.request_context_override.as_deref(),
+            );
+            let mut history = match crate::model::project_messages(&projected_messages) {
                 Ok(history) => history,
                 Err(error) => return (RunOutcome::Failed(error.into()), usage),
             };
-            let compaction_estimate = (prepared.action != RunAction::Compact)
+            if let Err(error) = hydrate_tool_images(&self.store, &mut history).await {
+                return (RunOutcome::Failed(error.into()), usage);
+            }
+            let persisted_messages = history.len();
+            let history = if prepared.action == RunAction::Compact {
+                super::history::user_terminated(
+                    history,
+                    "compaction:instruction",
+                    super::compaction::INSTRUCTIONS,
+                )
+            } else {
+                super::history::user_terminated(history, CONTINUE_MESSAGE_ID, CONTINUE_INSTRUCTION)
+            };
+            let transient_tail = history.len() > persisted_messages;
+            let compaction_estimate = (prepared.action != RunAction::Compact
+                && !compacted_since_model_success
+                && super::compaction::has_compactable_history(prepared, &messages))
                 .then(|| {
-                    super::compaction::compaction_estimate(prepared, &history, context_usage_anchor)
+                    super::compaction::compaction_estimate(
+                        prepared,
+                        &history,
+                        context_usage_anchor.as_ref(),
+                    )
                 })
                 .flatten();
             if let Some(estimated_tokens) = compaction_estimate {
@@ -218,6 +235,7 @@ impl RunEngine {
                     Ok((next_checkpoint, compaction_usage)) => {
                         checkpoint = next_checkpoint;
                         context_usage_anchor = None;
+                        compacted_since_model_success = true;
                         if let Some(compaction_usage) = compaction_usage {
                             accumulate_usage(&mut usage, compaction_usage);
                         }
@@ -235,22 +253,6 @@ impl RunEngine {
                 checkpoint_id = checkpoint.0,
                 "starting model call"
             );
-            let mut history = history;
-            if let Err(error) = hydrate_tool_images(&self.store, &mut history).await {
-                return (RunOutcome::Failed(error.into()), usage);
-            }
-            // The usage anchor counts persisted messages only; a transient
-            // tail is provider-visible but never committed.
-            let anchored_messages = history.len();
-            let history = if prepared.action == RunAction::Compact {
-                super::history::user_terminated(
-                    history,
-                    "compaction:instruction",
-                    super::compaction::INSTRUCTIONS,
-                )
-            } else {
-                super::history::user_terminated(history, CONTINUE_MESSAGE_ID, CONTINUE_INSTRUCTION)
-            };
             let request = crate::model::ModelRequest {
                 prompt: prepared.prompt.clone(),
                 model: prepared.model.clone(),
@@ -320,19 +322,15 @@ impl RunEngine {
                                     if let Some(cycle_usage) = cycle.usage {
                                         update_context_usage_anchor(
                                             &mut context_usage_anchor,
+                                            prepared,
                                             cycle_usage,
-                                            anchored_messages,
+                                            &request.history,
                                         );
                                         accumulate_usage(&mut usage, cycle_usage);
                                     }
                                 }
                                 Err(failure) => {
                                     if let Some(cycle_usage) = failure.usage {
-                                        update_context_usage_anchor(
-                                            &mut context_usage_anchor,
-                                            cycle_usage,
-                                            anchored_messages,
-                                        );
                                         accumulate_usage(&mut usage, cycle_usage);
                                     }
                                 }
@@ -375,11 +373,6 @@ impl RunEngine {
                     Ok(cycle) => break 'attempt cycle,
                     Err(cycle_failure) => {
                         if let Some(cycle_usage) = cycle_failure.usage {
-                            update_context_usage_anchor(
-                                &mut context_usage_anchor,
-                                cycle_usage,
-                                anchored_messages,
-                            );
                             accumulate_usage(&mut usage, cycle_usage);
                         }
                         if cancellation.is_cancelled() {
@@ -394,11 +387,27 @@ impl RunEngine {
                         // estimate missed. Without this a conversation that
                         // crosses the line is wedged: every retry rebuilds the
                         // same prompt and gets the same refusal.
-                        if !overflow_compacted
-                            && prepared.action != RunAction::Compact
-                            && matches!(&cycle_failure.failure, RunFailure::Provider(message)
-                                if super::compaction::is_context_overflow(message))
-                        {
+                        if matches!(
+                            &cycle_failure.failure,
+                            RunFailure::Provider(message)
+                                if super::compaction::is_context_overflow(message)
+                        ) {
+                            if prepared.action == RunAction::Compact
+                                || overflow_compacted
+                                || compacted_since_model_success
+                                || !super::compaction::has_compactable_history(prepared, &messages)
+                            {
+                                return (
+                                    RunOutcome::Failed(RunFailure::Protocol(
+                                        super::compaction::overflow_message(
+                                            prepared,
+                                            &request.history,
+                                            transient_tail,
+                                        ),
+                                    )),
+                                    usage,
+                                );
+                            }
                             tracing::warn!(
                                 provider_call_index,
                                 checkpoint_id = checkpoint.0,
@@ -420,10 +429,7 @@ impl RunEngine {
                             };
                             let messages =
                                 match self.store.load_checkpoint_messages(checkpoint).await {
-                                    Ok(messages) => crate::model::project_request_context_once(
-                                        &messages,
-                                        prepared.request_context_override.as_deref(),
-                                    ),
+                                    Ok(messages) => messages,
                                     Err(error) => return (RunOutcome::Failed(error.into()), usage),
                                 };
                             match self
@@ -433,6 +439,7 @@ impl RunEngine {
                                 Ok((next_checkpoint, compaction_usage)) => {
                                     checkpoint = next_checkpoint;
                                     context_usage_anchor = None;
+                                    compacted_since_model_success = true;
                                     if let Some(compaction_usage) = compaction_usage {
                                         accumulate_usage(&mut usage, compaction_usage);
                                     }
@@ -538,11 +545,13 @@ impl RunEngine {
             if let Some(cycle_usage) = cycle.usage {
                 update_context_usage_anchor(
                     &mut context_usage_anchor,
+                    prepared,
                     cycle_usage,
-                    anchored_messages,
+                    &request.history,
                 );
                 accumulate_usage(&mut usage, cycle_usage);
             }
+            compacted_since_model_success = false;
 
             if prepared.action == RunAction::Compact {
                 if !cycle.calls.is_empty() {
@@ -778,17 +787,22 @@ impl RunEngine {
             .iter()
             .map(|message| message.message_id.as_str())
             .collect::<HashSet<_>>();
+        let projected_messages = crate::model::project_request_context_once(
+            messages,
+            prepared.request_context_override.as_deref(),
+        );
         let (compactable, retained_request_context) =
-            super::compaction::partition(messages, &current_ids);
+            super::compaction::partition(&projected_messages, &current_ids);
+        let retained_request_context = retained_request_context.and_then(|retained| {
+            messages
+                .iter()
+                .find(|message| message.message_id == retained.message_id)
+                .cloned()
+        });
         if compactable.is_empty() {
-            let projected = crate::model::project_messages(messages)
+            let projected = crate::model::project_messages(&projected_messages)
                 .map_err(|error| RunOutcome::Failed(error.into()))?;
-            let message = super::compaction::validate_compacted(prepared, &projected)
-                .err()
-                .unwrap_or_else(|| {
-                    "context overflow after compaction: no conversation history can be compacted"
-                        .into()
-                });
+            let message = super::compaction::overflow_message(prepared, &projected, false);
             return Err(RunOutcome::Failed(RunFailure::Protocol(message)));
         }
 
@@ -913,16 +927,6 @@ impl RunEngine {
         let mut replacement = retained_request_context.into_iter().collect::<Vec<_>>();
         replacement.push(summary_message);
         replacement.extend(prepared.initial_messages.iter().cloned());
-        // Persisted replacement keeps the original request-context; only the
-        // projection used for the budget check gets the compact catalogue.
-        let projected_replacement = crate::model::project_request_context_once(
-            &replacement,
-            prepared.request_context_override.as_deref(),
-        );
-        let projected_replacement = crate::model::project_messages(&projected_replacement)
-            .map_err(|error| RunOutcome::Failed(error.into()))?;
-        super::compaction::validate_compacted(prepared, &projected_replacement)
-            .map_err(|message| RunOutcome::Failed(RunFailure::Protocol(message)))?;
         let mut checkpoint = self
             .store
             .replace_checkpoint(
@@ -1026,14 +1030,12 @@ fn context_usage_snapshot(tokens: u64) -> Usage {
 
 fn update_context_usage_anchor(
     anchor: &mut Option<ContextUsageAnchor>,
+    prepared: &PreparedRun,
     usage: Usage,
-    message_count: usize,
+    prefix: &[crate::model::ProjectedMessage],
 ) {
-    if let Some(context_input_tokens) = usage.context_input_tokens {
-        *anchor = Some(ContextUsageAnchor {
-            context_input_tokens,
-            message_count,
-        });
+    if let Some(measured) = ContextUsageAnchor::from_usage(prepared, prefix, usage) {
+        *anchor = Some(measured);
     }
 }
 

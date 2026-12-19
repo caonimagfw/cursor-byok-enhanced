@@ -13,10 +13,13 @@ use cursor_server::{
         TransportCommand, TransportRegistry,
     },
     model::{
-        ContentPart, ConversationId, MessageContent, ModelConfigInput, ModelType, Origin,
-        ProjectedContent, Role, Usage, OPENAI_CHAT_ENDPOINT,
+        CanonicalMessage, ContentPart, ConversationId, MessageContent, ModelConfigInput, ModelSpec,
+        ModelType, Origin, PreparedRun, ProjectedContent, PromptSpec, Role, RunAction, RunId, RunKind,
+        Usage, OPENAI_CHAT_ENDPOINT,
     },
     provider::{FinishReason, ModelEvent},
+    run::{CommitCause, RunEngine, RunEvent, RunOutcome},
+    store::RunStatus,
 };
 use prost::Message;
 
@@ -312,7 +315,7 @@ async fn automatic_compaction_preflights_provider_input_and_records_rebuilt_toke
 }
 
 #[tokio::test]
-async fn incremental_preflight_uses_conversation_anchor_across_model_switch() {
+async fn incremental_preflight_does_not_reuse_usage_across_model_switch() {
     let (_directory, store) = fixtures::temp_store().await;
     let model_a = store
         .create_model(&ModelConfigInput {
@@ -370,6 +373,7 @@ async fn incremental_preflight_uses_conversation_anchor_across_model_switch() {
         .unwrap();
     let provider = fake_provider::FakeProvider::default();
     provider.push(text_response("old answer", 103_904, 12));
+    provider.push(text_response("summary after model switch", 104_000, 12));
     provider.push(text_response("new answer", 104_000, 12));
     let assets = PromptAssets::load(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -389,7 +393,7 @@ async fn incremental_preflight_uses_conversation_anchor_across_model_switch() {
         user_request(
             "anchor-conversation",
             "anchor-user-1",
-            &"x".repeat(400_000),
+            &"x".repeat(800_000),
             &model_a.model_hash,
             None,
         ),
@@ -408,13 +412,13 @@ async fn incremental_preflight_uses_conversation_anchor_across_model_switch() {
     )
     .await;
 
-    assert_eq!(second.summary_started, 0);
-    assert_eq!(second.summary_completed, 0);
-    assert_eq!(provider.requests().len(), 2);
+    assert_eq!(second.summary_started, 1);
+    assert_eq!(second.summary_completed, 1);
+    assert_eq!(provider.requests().len(), 3);
 }
 
 #[tokio::test]
-async fn irreducibly_oversized_current_input_fails_before_provider_dispatch() {
+async fn irreducibly_oversized_current_input_stops_after_provider_refusal() {
     let (_directory, store) = fixtures::temp_store().await;
     let model = store
         .create_model(&ModelConfigInput {
@@ -444,6 +448,7 @@ async fn irreducibly_oversized_current_input_fails_before_provider_dispatch() {
         .await
         .unwrap();
     let provider = fake_provider::FakeProvider::default();
+    provider.push_error(cursor_server::Error::Provider("prompt is too long".into()));
     let assets = PromptAssets::load(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("prompt/cursor")
@@ -469,7 +474,7 @@ async fn irreducibly_oversized_current_input_fails_before_provider_dispatch() {
     )
     .await;
 
-    assert!(provider.requests().is_empty());
+    assert_eq!(provider.requests().len(), 1);
     assert_eq!(output.summary_started, 0);
     assert_eq!(output.summary_completed, 0);
 }
@@ -658,6 +663,135 @@ async fn assistant_terminated_history_is_sent_with_a_user_tail() {
             .all(|message| message.message_id != "runtime:continue"),
         "the continuation tail is provider-visible only and never persisted"
     );
+}
+
+#[tokio::test]
+async fn reused_current_input_and_attachment_survive_retry_and_automatic_compaction() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let conversation_id = ConversationId::new("reused-input-conversation");
+    let history_checkpoint = store
+        .import_checkpoint(&conversation_id, &[fixtures::user("past-input", "past input")])
+        .await
+        .unwrap();
+    let current_input = CanonicalMessage::parts(
+        "current-input",
+        Role::User,
+        Origin::User,
+        vec![
+            ContentPart::Text {
+                text: "preserve this exact current input".into(),
+            },
+            ContentPart::Image {
+                mime_type: "image/png".into(),
+                data: vec![0, 1, 2, 255],
+            },
+        ],
+    );
+    let mut model = ModelSpec::new("model");
+    model.context_window_tokens = Some(100_000);
+    let mut prepared = PreparedRun {
+        run_id: RunId::new("seed-input-run"),
+        cursor_request_id: None,
+        conversation_id: conversation_id.clone(),
+        kind: RunKind::Root,
+        model,
+        prompt: PromptSpec {
+            instructions: String::new(),
+            tools: Vec::new(),
+        },
+        initial_messages: vec![current_input.clone()],
+        action: RunAction::Start,
+        base_checkpoint_id: history_checkpoint,
+        request_context_override: Some(String::new()),
+    };
+    store.claim_run(&prepared).await.unwrap();
+    let (current_checkpoint, inserted) = store
+        .append_message_once(
+            &conversation_id,
+            &prepared.run_id,
+            history_checkpoint,
+            &current_input,
+        )
+        .await
+        .unwrap();
+    assert!(inserted);
+    store
+        .finish_run(&prepared.run_id, RunStatus::Completed, None, None)
+        .await
+        .unwrap();
+    let (retry_checkpoint, reused) = store
+        .match_checkpoint_prefix(
+            &conversation_id,
+            history_checkpoint,
+            &prepared.initial_messages,
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry_checkpoint, current_checkpoint);
+    assert_eq!(reused, 1);
+    assert_eq!(prepared.initial_messages, vec![current_input.clone()]);
+    prepared.run_id = RunId::new("retry-input-run");
+    prepared.base_checkpoint_id = retry_checkpoint;
+
+    let provider = fake_provider::FakeProvider::default();
+    provider.push_error(cursor_server::Error::Provider("context_length_exceeded".into()));
+    provider.push(text_response("durable history summary", 100, 10));
+    provider.push(text_response("answer after retry", 100, 10));
+    let (port, mut session, handle) = cursor_server::run::channel(prepared.run_id.clone(), 32);
+    let cancellation = handle.cancellation();
+    let engine = RunEngine::new(store.clone(), Arc::new(provider.clone()));
+    let task = tokio::spawn(async move { engine.run(prepared, port, cancellation).await });
+    let mut initial_commits = 0;
+    let mut compactions = 0;
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), session.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            RunEvent::MessagesCommitted(committed) => {
+                if committed.cause == CommitCause::InitialMessages {
+                    initial_commits += 1;
+                }
+                committed.barrier.complete(Ok(()));
+            }
+            RunEvent::AutoCompactionStarted => compactions += 1,
+            RunEvent::Ended(outcome) => {
+                assert_eq!(outcome, RunOutcome::Completed);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(task.await.unwrap(), RunOutcome::Completed);
+    assert_eq!(initial_commits, 0);
+    assert_eq!(compactions, 1);
+    let stored = store.load_current_messages(&conversation_id).await.unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .filter(|message| message.message_id == current_input.message_id)
+            .collect::<Vec<_>>(),
+        vec![&current_input]
+    );
+    let projected_current =
+        cursor_server::model::project_messages(std::slice::from_ref(&current_input)).unwrap();
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1]
+        .history
+        .iter()
+        .all(|message| message.message_id != current_input.message_id));
+    for request in [&requests[0], &requests[2]] {
+        assert_eq!(
+            request
+                .history
+                .iter()
+                .filter(|message| message.message_id == current_input.message_id)
+                .collect::<Vec<_>>(),
+            vec![&projected_current[0]]
+        );
+    }
 }
 
 #[derive(Default)]

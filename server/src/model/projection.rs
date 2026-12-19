@@ -29,17 +29,15 @@ pub struct ProjectedMessage {
     pub content: ProjectedContent,
 }
 
-/// Keeps only the newest request-context message and optionally swaps its
-/// text for the compact rendering used by this run. Stored messages stay
-/// untouched; this only shapes the model-facing projection and the compaction
-/// budget, so old catalogues never re-enter the model.
+/// Projects the newest generated request context without changing stored messages.
+/// `None` preserves its text; `Some("")` clears it; other values replace its text.
 pub fn project_request_context_once(
     messages: &[CanonicalMessage],
     override_text: Option<&str>,
 ) -> Vec<CanonicalMessage> {
     let Some(newest) = messages
         .iter()
-        .rposition(|message| message.message_id.starts_with("request-context:"))
+        .rposition(is_request_context)
     else {
         return messages.to_vec();
     };
@@ -47,11 +45,12 @@ pub fn project_request_context_once(
         .iter()
         .enumerate()
         .filter(|(index, message)| {
-            !message.message_id.starts_with("request-context:") || *index == newest
+            !is_request_context(message)
+                || (*index == newest && override_text != Some(""))
         })
         .map(|(index, message)| {
             if index == newest {
-                if let Some(text) = override_text.filter(|text| !text.is_empty()) {
+                if let Some(text) = override_text {
                     if let MessageContent::Parts { parts } = &message.content {
                         if matches!(parts.as_slice(), [ContentPart::Text { .. }]) {
                             return CanonicalMessage {
@@ -69,6 +68,17 @@ pub fn project_request_context_once(
             message.clone()
         })
         .collect()
+}
+
+pub(crate) fn is_request_context(message: &CanonicalMessage) -> bool {
+    message.message_id.starts_with("request-context:")
+        && message.origin == super::Origin::Prompt
+        && message.role == Role::User
+        && matches!(
+            &message.content,
+            MessageContent::Parts { parts }
+                if matches!(parts.as_slice(), [ContentPart::Text { .. }])
+        )
 }
 
 pub fn project_messages(messages: &[CanonicalMessage]) -> Result<Vec<ProjectedMessage>> {
@@ -304,5 +314,52 @@ mod tests {
         )];
         let projected = project_request_context_once(&messages, Some("ignored"));
         assert_eq!(projected, messages);
+    }
+
+    #[test]
+    fn empty_request_context_override_clears_all_generated_copies() {
+        let messages = [
+            request_context("request-context:a", "old full catalogue"),
+            CanonicalMessage::text("user", Role::User, Origin::User, "keep my input"),
+            request_context("request-context:b", "latest catalogue"),
+        ];
+        assert_eq!(
+            project_request_context_once(&messages, Some("")),
+            vec![messages[1].clone()]
+        );
+        assert_eq!(
+            project_request_context_once(&messages, None),
+            messages[1..]
+        );
+        assert_eq!(messages.len(), 3);
+    }
+
+    #[test]
+    fn request_context_projection_preserves_user_messages_and_attachments() {
+        let messages = [
+            CanonicalMessage::text(
+                "request-context:user",
+                Role::User,
+                Origin::User,
+                "user-authored content",
+            ),
+            CanonicalMessage::parts(
+                "request-context:attachment",
+                Role::User,
+                Origin::Prompt,
+                vec![
+                    ContentPart::Text { text: "rules".into() },
+                    ContentPart::Image {
+                        mime_type: "image/png".into(),
+                        data: vec![1],
+                    },
+                ],
+            ),
+            request_context("request-context:generated", "catalogue"),
+        ];
+        assert_eq!(
+            project_request_context_once(&messages, Some("")),
+            messages[..2]
+        );
     }
 }

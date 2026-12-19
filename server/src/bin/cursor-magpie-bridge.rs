@@ -37,6 +37,37 @@ struct Connection {
     // means the official Cursor classifier (`ClassifyAgentAutoReview`).
     #[serde(default, rename = "autoReview")]
     auto_review: Option<cursor_server::cursor::services::auto_review::AutoReviewConfig>,
+    #[serde(default, rename = "memoryLimitMB")]
+    memory_limit_mb: Option<u64>,
+    #[serde(default, rename = "tracesRetentionDays")]
+    traces_retention_days: Option<i64>,
+    #[serde(default, rename = "evictConversationIds")]
+    evict_conversation_ids: Vec<String>,
+}
+
+const DEFAULT_MEMORY_LIMIT_MB: u64 = 512;
+const LITE_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30);
+const DEFAULT_BLOB_GC_GRACE_MS: i64 = 10 * 60 * 1000;
+const DEFAULT_BLOB_GC_BATCH: usize = 500;
+const DEFAULT_BLOB_GC_MAX_PASSES: usize = 20;
+
+fn normalize_memory_limit_mb(value: Option<u64>) -> u64 {
+    match value {
+        Some(512 | 1024 | 2048 | 4096) => value.unwrap(),
+        _ => DEFAULT_MEMORY_LIMIT_MB,
+    }
+}
+
+fn read_cache_policy(bytes: &[u8]) -> (Option<u64>, Option<i64>, Vec<String>) {
+    serde_json::from_slice::<Connection>(bytes)
+        .map(|connection| {
+            (
+                connection.memory_limit_mb,
+                connection.traces_retention_days,
+                connection.evict_conversation_ids,
+            )
+        })
+        .unwrap_or((None, None, Vec::new()))
 }
 #[derive(Deserialize)]
 struct BridgeModel {
@@ -111,7 +142,7 @@ fn catalogue(bytes: &[u8]) -> Result<BridgeCatalogue, Box<dyn std::error::Error>
                 "group_name":"Magpie", "type": model_type, "base_url": c.gateway.trim_end_matches('/'),
                 "api_key":c.key, "tooltip_data":format!("Magpie / {}",m.id), "model_id":m.id,
                 "context_window_tokens":m.context.filter(|v| *v > 0),
-                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.40"}
+                "custom_headers_enabled":true, "custom_headers":{"User-Agent":"cursor-magpie-bridge/0.2.41"}
             });
             if let Some(endpoint) = openai_endpoint {
                 value["openai_endpoint"] = json!(endpoint);
@@ -165,11 +196,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let argument = std::env::args().nth(1);
     if argument.as_deref() == Some("--version") {
-        println!("0.2.40");
+        println!("0.2.41");
         return Ok(());
     }
     if argument.as_deref() == Some("--help") || argument.is_none() {
-        println!("cursor-magpie-bridge 0.2.40\nUsage: cursor-magpie-bridge --init-ca | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
+        println!("cursor-magpie-bridge 0.2.41\nUsage: cursor-magpie-bridge --init-ca | --gc-blobs | CONNECTION.json\nRequires CURSOR_BYOK_DATA_DIR (absolute path). --init-ca never modifies certificate trust.");
         return Ok(());
     }
     // A dedicated directory is mandatory: never open the desktop BYOK database.
@@ -184,6 +215,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
+    if argument.as_deref() == Some("--gc-blobs") {
+        let db_path = config::managed_data_dir()?.join("bridge.db");
+        if !db_path.exists() {
+            println!("{}", json!({"deleted": 0, "visitedRoots": 0}));
+            return Ok(());
+        }
+        let store = Store::connect(&format!("sqlite://{}", db_path.display())).await?;
+        let mut deleted = 0u64;
+        let mut visited_roots = 0u64;
+        for _ in 0..DEFAULT_BLOB_GC_MAX_PASSES {
+            let result = store
+                .gc_unreferenced_blobs(DEFAULT_BLOB_GC_GRACE_MS, DEFAULT_BLOB_GC_BATCH)
+                .await?;
+            deleted += result.deleted;
+            visited_roots = result.visited_roots;
+            if result.deleted == 0 {
+                break;
+            }
+        }
+        println!("{}", json!({"deleted": deleted, "visitedRoots": visited_roots}));
+        return Ok(());
+    }
     let path = PathBuf::from(argument.unwrap());
     let mut contents = tokio::fs::read(&path).await?;
     let agent_review = serde_json::from_slice::<Connection>(&contents)
@@ -194,6 +247,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .and_then(|connection| connection.auto_review)
         .unwrap_or_default();
+    let (file_memory_limit_mb, file_traces_days, mut pending_evict_ids) =
+        read_cache_policy(&contents);
+    let env_memory_limit_mb = std::env::var("CURSOR_BRIDGE_MEMORY_LIMIT_MB")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok());
+    let mut memory_limit_mb = normalize_memory_limit_mb(file_memory_limit_mb.or(env_memory_limit_mb));
+    let mut traces_retention_days = file_traces_days.unwrap_or(7).max(0);
     let BridgeCatalogue {
         inputs,
         default_model_hash,
@@ -292,6 +352,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         parent_signal.cancel();
     });
     let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let mut last_lite_maintenance = std::time::Instant::now()
+        .checked_sub(LITE_MAINTENANCE_INTERVAL)
+        .unwrap_or_else(std::time::Instant::now);
+    let mut lite_policy_dirty = false;
     #[cfg(unix)]
     let terminate = async {
         if let Ok(mut signal) =
@@ -311,20 +375,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ = interval.tick() => {
                 if server.is_finished() { break; }
                 match tokio::fs::read(&path).await {
-                    Ok(next) if next != contents => match catalogue(&next) {
-                        Ok(BridgeCatalogue { inputs, default_model_hash }) => {
-                            let default_saved = store
-                                .set_bridge_default_model_hash(default_model_hash.as_deref())
-                                .await
-                                .is_ok();
-                            if default_saved && store.replace_bridge_models(&inputs).await.is_ok() {
-                                contents = next;
-                                println!("{}",json!({"event":"catalogue","models":inputs.len()}));
-                            } else { eprintln!("catalogue update failed; retaining last complete catalogue"); }
+                    Ok(next) if next != contents => {
+                        let (next_limit, next_traces_days, next_evict_ids) = read_cache_policy(&next);
+                        let normalized_limit = normalize_memory_limit_mb(next_limit.or(env_memory_limit_mb));
+                        let normalized_traces = next_traces_days.unwrap_or(traces_retention_days).max(0);
+                        if normalized_limit != memory_limit_mb
+                            || normalized_traces != traces_retention_days
+                            || !next_evict_ids.is_empty()
+                        {
+                            memory_limit_mb = normalized_limit;
+                            traces_retention_days = normalized_traces;
+                            pending_evict_ids = next_evict_ids;
+                            lite_policy_dirty = true;
                         }
-                        Err(_) => eprintln!("invalid catalogue; retaining last complete catalogue"),
-                    },
+                        match catalogue(&next) {
+                            Ok(BridgeCatalogue { inputs, default_model_hash }) => {
+                                let default_saved = store
+                                    .set_bridge_default_model_hash(default_model_hash.as_deref())
+                                    .await
+                                    .is_ok();
+                                if default_saved && store.replace_bridge_models(&inputs).await.is_ok() {
+                                    contents = next;
+                                    println!("{}",json!({"event":"catalogue","models":inputs.len()}));
+                                } else { eprintln!("catalogue update failed; retaining last complete catalogue"); }
+                            }
+                            Err(_) => eprintln!("invalid catalogue; retaining last complete catalogue"),
+                        }
+                    }
                     _ => {},
+                }
+                if lite && (lite_policy_dirty || last_lite_maintenance.elapsed() >= LITE_MAINTENANCE_INTERVAL) {
+                    let limit_bytes = (memory_limit_mb as i64).saturating_mul(1024 * 1024);
+                    let evict_ids = std::mem::take(&mut pending_evict_ids);
+                    match store
+                        .enforce_lite_memory_limit(limit_bytes, traces_retention_days, &evict_ids)
+                        .await
+                    {
+                        Ok(report) => {
+                            let conversation_ids = store.idle_conversation_ids(500).await.unwrap_or_default();
+                            let at_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as i64;
+                            println!(
+                                "{}",
+                                json!({
+                                    "event": "lite_cache",
+                                    "atMs": at_ms,
+                                    "bytes": report.bytes_after,
+                                    "liveBytes": report.live_bytes_after,
+                                    "limitBytes": limit_bytes,
+                                    "memoryLimitMB": memory_limit_mb,
+                                    "evictedSessions": report.evicted_sessions,
+                                    "evictedBlobs": report.evicted_blobs,
+                                    "evictedCalls": report.evicted_calls,
+                                    "evictedTraces": report.evicted_traces,
+                                    "overLimit": report.over_limit_active_only,
+                                    "conversationIds": conversation_ids
+                                })
+                            );
+                        }
+                        Err(error) => eprintln!("lite cache maintenance failed: {error}"),
+                    }
+                    lite_policy_dirty = false;
+                    last_lite_maintenance = std::time::Instant::now();
                 }
             }
         }

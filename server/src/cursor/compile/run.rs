@@ -1,5 +1,5 @@
 //! Compiles an AgentRunRequest into a PreparedRun.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use uuid::Uuid;
 
@@ -11,7 +11,7 @@ use crate::{
         protocol::proto::agent::v1 as pb,
         services::blob_sync::BlobSynchronizer,
         services::context_sync::RequestContextSynchronizer,
-        tools::runtime::{ExecContext, SubagentModel},
+        tools::runtime::{ExecContext, McpRoute, SubagentModel},
     },
     model::{
         CanonicalMessage, ContentPart, ConversationId, MessageContent, ModelLatency, ModelSpec,
@@ -104,6 +104,7 @@ pub(crate) async fn prepare(
         request
             .conversation_id
             .clone()
+            .filter(|id| !id.trim().is_empty())
             .unwrap_or_else(|| request_id.into()),
     );
     let run_id = execution_run_id(request_id);
@@ -149,7 +150,8 @@ pub(crate) async fn prepare(
         let encoded = serde_json::to_vec(&summary)?;
         trace.artifact("history_projection", "byok_server", &encoded, summary);
     }
-    let mut request_context = context::hydrate(request, context_sync).await?;
+    let mut request_context =
+        context::hydrate(request, context_sync, conversation_id.as_str()).await?;
     if let Some(rules_dir) = local_rules_dir {
         context::merge_local_rules(&mut request_context, rules_dir);
     }
@@ -165,13 +167,6 @@ pub(crate) async fn prepare(
             "Auto-Review enabled for Cursor run"
         );
     }
-    let mcp_mode =
-        context::mcp_catalog_mode(request.subagent_type_name.is_some(), &request_context);
-    // Compact rendering is a projection detail: the persisted request-context
-    // message is never rewritten, only the model-facing copy is replaced.
-    let request_context_override = (mcp_mode == context::McpCatalogMode::Compact)
-        .then(|| break_messages::compile_request_context_text(&request_context, mcp_mode))
-        .transpose()?;
     let ActionProjection {
         mode: mode_number,
         mut turn_user,
@@ -215,7 +210,39 @@ pub(crate) async fn prepare(
         overrides = ?describe_overrides(&subagent_model_overrides),
         "resolved run model"
     );
+    let can_call_mcp = compiler.has_tool(checkpoint_mode, "CallMcpTool");
+    let can_discover_mcp = compiler.has_tool(checkpoint_mode, "GetMcpTools");
+    let mcp_mode = match (can_call_mcp, can_discover_mcp) {
+        (true, true) => context::McpCatalogMode::Compact {
+            budget: context::mcp_catalog_budget(model.context_window_tokens.unwrap_or_default()),
+        },
+        (true, false) => context::McpCatalogMode::Full,
+        _ => context::McpCatalogMode::None,
+    };
     let dynamic = context::dynamic_mcp(request, &request_context)?;
+    let mut mcp_routes = context::meta_mcp_routes(&request_context, &dynamic);
+    if !can_discover_mcp {
+        for route in mcp_routes.values_mut() {
+            route.requires_discovery = false;
+        }
+    }
+    let mut visible_context = request_context.clone();
+    if let Some(options) = visible_context.mcp_meta_tool_options.as_mut() {
+        for server in &mut options.mcp_descriptors {
+            server.tools.retain(|tool| {
+                mcp_routes.contains_key(&(server.server_identifier.clone(), tool.tool_name.clone()))
+            });
+        }
+    }
+    let request_context_text = break_messages::compile_request_context_text(
+        &visible_context,
+        mcp_mode,
+    )?;
+    let request_context_override = Some(if compacting {
+        String::new()
+    } else {
+        request_context_text.clone()
+    });
     let subagents_disabled = subagent_model_overrides
         .first()
         .is_some_and(|(_, selection)| {
@@ -232,6 +259,25 @@ pub(crate) async fn prepare(
     )?;
     if subagents_disabled {
         checkpoint_prompt.tools.retain(|tool| tool.name != "Task");
+    }
+    // Keep execution routes for history and approval, otherwise omitting a
+    // duplicate model-facing definition would also disable existing calls.
+    if can_call_mcp {
+        let covered = context::meta_covered_tools(&request_context, mcp_mode, &dynamic);
+        let covered_names = dynamic
+            .iter()
+            .filter(|(_, (wire, _))| {
+                covered.contains(&(
+                    wire.name.clone(),
+                    wire.provider_identifier.clone(),
+                    wire.tool_name.clone(),
+                ))
+            })
+            .map(|(name, _)| name.clone())
+            .collect::<HashSet<_>>();
+        checkpoint_prompt
+            .tools
+            .retain(|tool| !covered_names.contains(&tool.name));
     }
     let prompt = if compacting {
         compiler.prompt_spec(Mode::Compaction, &model, &[], false)?
@@ -260,10 +306,9 @@ pub(crate) async fn prepare(
     {
         break_messages::compile_request_context(
             "identity",
-            &request_context,
+            &request_context_text,
             base_messages.as_deref().unwrap_or_default(),
-            mcp_mode,
-        )?
+        )
     } else {
         None
     };
@@ -305,15 +350,14 @@ pub(crate) async fn prepare(
                 }),
                 None => break_messages::compile_request_context(
                     event_id,
-                    &request_context,
+                    &request_context_text,
                     base_messages.as_deref().unwrap_or_default(),
-                    mcp_mode,
-                )?,
+                ),
             }
         }
         _ => None,
     };
-    let mut initial_messages = if compacting {
+    let initial_messages = if compacting {
         Vec::new()
     } else {
         match (turn_user.clone(), event_id) {
@@ -367,10 +411,11 @@ pub(crate) async fn prepare(
             }
         }
     };
-    let (base_checkpoint_id, reused) = store
+    // Compaction must protect reused current input and its attachments;
+    // insertion is idempotent, so dropping reused messages is unnecessary.
+    let (base_checkpoint_id, _) = store
         .match_checkpoint_prefix(&conversation_id, base_checkpoint_id, &initial_messages)
         .await?;
-    initial_messages.drain(..reused);
     let action = if compacting {
         RunAction::Compact
     } else if starts_turn {
@@ -396,6 +441,7 @@ pub(crate) async fn prepare(
     let exec = exec_context(
         request,
         &request_context,
+        mcp_routes,
         &conversation_id,
         &model.model_id,
         subagents_disabled,
@@ -664,6 +710,7 @@ pub(super) fn mode_from_proto(mode: i32) -> Result<Mode> {
 fn exec_context(
     request: &pb::AgentRunRequest,
     request_context: &pb::RequestContext,
+    mcp_routes: HashMap<(String, String), McpRoute>,
     conversation_id: &ConversationId,
     model_id: &str,
     subagents_disabled: bool,
@@ -696,7 +743,7 @@ fn exec_context(
             .map(|env| env.terminals_folder.clone())
             .unwrap_or_default(),
         admin_command_denylist: request_context.admin_command_denylist.clone(),
-        mcp_routes: context::meta_mcp_routes(request_context),
+        mcp_routes,
         auto_review: crate::cursor::services::auto_review::context_from_request(
             request_context,
             request_headers,
@@ -861,6 +908,7 @@ mod tests {
         exec_context(
             &request(),
             &pb::RequestContext::default(),
+            HashMap::new(),
             &ConversationId::new("conv"),
             &parent.model_id,
             false,

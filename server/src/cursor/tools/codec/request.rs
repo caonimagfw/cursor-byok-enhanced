@@ -299,9 +299,39 @@ pub(crate) fn mcp_meta_request(
     route: &McpRoute,
     review: Option<&ReviewDecision>,
 ) -> Result<pb::AgentServerMessage> {
-    if route.name.is_empty() || route.provider_identifier.is_empty() || route.tool_name.is_empty() {
+    let discovered = route.discovered.get();
+    if route.requires_discovery && discovered.is_none() {
+        return Err(Error::Protocol(format!(
+            "MCP definition for {server_identifier}/{} requires discovery: call GetMcpTools with server and toolName before calling this tool",
+            route.tool_name
+        )));
+    }
+    let (name, provider_identifier, tool_name) = match discovered {
+        Some(definition) => (
+            definition.name.as_str(),
+            definition.provider_identifier.as_str(),
+            definition.tool_name.as_str(),
+        ),
+        None => (
+            route.name.as_str(),
+            route.provider_identifier.as_str(),
+            route.tool_name.as_str(),
+        ),
+    };
+    if name.trim().is_empty()
+        || provider_identifier.trim().is_empty()
+        || tool_name != route.tool_name
+        || tool_name.trim().is_empty()
+    {
         return Err(Error::Protocol(format!(
             "MCP definition for {server_identifier} is incomplete"
+        )));
+    }
+    if !route.requires_discovery
+        && (name != route.name || provider_identifier != route.provider_identifier)
+    {
+        return Err(Error::Protocol(format!(
+            "MCP definition for {server_identifier} differs from its captured direct route"
         )));
     }
     let requested_tool = call
@@ -328,11 +358,11 @@ pub(crate) fn mcp_meta_request(
         id,
         call,
         pb::exec_server_message::Message::McpArgs(pb::McpArgs {
-            name: route.name.clone(),
+            name: name.into(),
             args,
             tool_call_id: call.call_id.clone(),
-            provider_identifier: route.provider_identifier.clone(),
-            tool_name: route.tool_name.clone(),
+            provider_identifier: provider_identifier.into(),
+            tool_name: tool_name.into(),
             smart_mode_approval,
             smart_mode_approval_only: false,
             skip_approval,

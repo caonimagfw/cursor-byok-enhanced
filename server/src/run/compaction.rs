@@ -2,12 +2,10 @@
 
 use std::collections::HashSet;
 
-use crate::{
-    model::{
-        estimate_context_tokens, estimate_projected_messages_tokens, CanonicalMessage, PreparedRun,
-        ProjectedContent, ProjectedMessage, Role,
-    },
-    store::ContextUsageAnchor,
+use crate::model::{
+    estimate_context_tokens, estimate_projected_messages_tokens, estimate_text_tokens,
+    is_request_context, CanonicalMessage, ConversationId, ModelSpec, PreparedRun, ProjectedContent,
+    ProjectedMessage, PromptSpec, Role, RunAction, RunId, Usage,
 };
 
 const FALLBACK_CHARS: usize = 12_000;
@@ -31,7 +29,49 @@ pub(super) fn context_budget(context_window: u64) -> u64 {
 }
 
 pub(super) fn input_budget(prepared: &PreparedRun) -> Option<u64> {
-    prepared.model.context_window_tokens.map(context_budget)
+    prepared
+        .model
+        .context_window_tokens
+        .filter(|window| *window > 0)
+        .map(context_budget)
+}
+
+pub(super) struct ContextUsageAnchor {
+    context_input_tokens: u64,
+    prefix: Vec<ProjectedMessage>,
+    conversation_id: ConversationId,
+    run_id: RunId,
+    model: ModelSpec,
+    prompt: PromptSpec,
+}
+
+impl ContextUsageAnchor {
+    pub(super) fn from_usage(
+        prepared: &PreparedRun,
+        prefix: &[ProjectedMessage],
+        usage: Usage,
+    ) -> Option<Self> {
+        if prepared.action == RunAction::Compact || prepared.conversation_id.as_str().is_empty() {
+            return None;
+        }
+        Some(Self {
+            context_input_tokens: usage.context_input_tokens?,
+            prefix: prefix.to_vec(),
+            conversation_id: prepared.conversation_id.clone(),
+            run_id: prepared.run_id.clone(),
+            model: prepared.model.clone(),
+            prompt: prepared.prompt.clone(),
+        })
+    }
+
+    fn matches(&self, prepared: &PreparedRun, messages: &[ProjectedMessage]) -> bool {
+        self.conversation_id == prepared.conversation_id
+            && self.run_id == prepared.run_id
+            && self.model == prepared.model
+            && self.prompt == prepared.prompt
+            && prepared.action != RunAction::Compact
+            && messages.starts_with(&self.prefix)
+    }
 }
 
 /// Whether a provider failure means the prompt did not fit.
@@ -122,15 +162,15 @@ fn is_turn_boundary(message: &ProjectedMessage) -> bool {
 pub(super) fn estimated_tokens(
     prepared: &PreparedRun,
     projected_messages: &[ProjectedMessage],
-    anchor: Option<ContextUsageAnchor>,
+    anchor: Option<&ContextUsageAnchor>,
 ) -> u64 {
     anchor
-        .filter(|anchor| anchor.message_count <= projected_messages.len())
+        .filter(|anchor| anchor.matches(prepared, projected_messages))
         .map(|anchor| {
             anchor
                 .context_input_tokens
                 .saturating_add(estimate_projected_messages_tokens(
-                    &projected_messages[anchor.message_count..],
+                    &projected_messages[anchor.prefix.len()..],
                 ))
         })
         .unwrap_or_else(|| estimate_context_tokens(&prepared.prompt, projected_messages))
@@ -139,7 +179,7 @@ pub(super) fn estimated_tokens(
 pub(super) fn compaction_estimate(
     prepared: &PreparedRun,
     projected_messages: &[ProjectedMessage],
-    anchor: Option<ContextUsageAnchor>,
+    anchor: Option<&ContextUsageAnchor>,
 ) -> Option<u64> {
     let budget = input_budget(prepared)?;
     let estimated = estimated_tokens(prepared, projected_messages, anchor);
@@ -150,34 +190,73 @@ pub(super) fn compaction_estimate(
 pub(super) fn should_compact(
     prepared: &PreparedRun,
     projected_messages: &[ProjectedMessage],
-    anchor: Option<ContextUsageAnchor>,
+    anchor: Option<&ContextUsageAnchor>,
 ) -> bool {
     compaction_estimate(prepared, projected_messages, anchor).is_some()
 }
 
-pub(super) fn validate_compacted(
+pub(super) fn overflow_message(
     prepared: &PreparedRun,
     projected_messages: &[ProjectedMessage],
-) -> std::result::Result<u64, String> {
-    let estimated = estimate_context_tokens(&prepared.prompt, projected_messages);
-    let Some(budget) = input_budget(prepared) else {
-        return Ok(estimated);
-    };
-    if estimated <= budget {
-        return Ok(estimated);
+    transient_tail: bool,
+) -> String {
+    let instructions = estimate_text_tokens(&prepared.prompt.instructions);
+    let tools = estimate_context_tokens(&prepared.prompt, &[]).saturating_sub(instructions);
+    let current_ids = prepared
+        .initial_messages
+        .iter()
+        .map(|message| message.message_id.as_str())
+        .collect::<HashSet<_>>();
+    let mut request_context = 0_u64;
+    let mut current_input = 0_u64;
+    let mut history = 0_u64;
+    let mut tail = 0_u64;
+    for (index, message) in projected_messages.iter().enumerate() {
+        let tokens = estimate_projected_messages_tokens(std::slice::from_ref(message));
+        let bucket = if transient_tail && index + 1 == projected_messages.len() {
+            &mut tail
+        } else if message.message_id.starts_with("request-context:") {
+            &mut request_context
+        } else if current_ids.contains(message.message_id.as_str()) {
+            &mut current_input
+        } else {
+            &mut history
+        };
+        *bucket = bucket.saturating_add(tokens);
     }
-    Err(format!(
-        "context overflow after compaction: estimated input {estimated} tokens exceeds budget {budget} tokens"
-    ))
+    let estimated = instructions
+        .saturating_add(tools)
+        .saturating_add(request_context)
+        .saturating_add(current_input)
+        .saturating_add(history)
+        .saturating_add(tail);
+    let budget = input_budget(prepared)
+        .map(|tokens| tokens.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    format!(
+        "context overflow: provider rejected input and no further history compaction is available; \
+         estimated input {estimated} tokens, budget {budget} tokens \
+         (instructions={instructions}, tools={tools}, request_context={request_context}, \
+         current_input={current_input}, history={history}, transient_tail={tail})"
+    )
+}
+
+pub(super) fn has_compactable_history(prepared: &PreparedRun, messages: &[CanonicalMessage]) -> bool {
+    let current_ids = prepared
+        .initial_messages
+        .iter()
+        .map(|message| message.message_id.as_str())
+        .collect::<HashSet<_>>();
+    messages.iter().any(|message| {
+        !is_request_context(message) && !current_ids.contains(message.message_id.as_str())
+    })
 }
 
 pub(super) fn partition(
     messages: &[CanonicalMessage],
     current_ids: &HashSet<&str>,
 ) -> (Vec<CanonicalMessage>, Option<CanonicalMessage>) {
-    let latest_request_context = messages
-        .iter()
-        .rposition(|message| message.message_id.starts_with("request-context:"));
+    let latest_request_context = messages.iter().rposition(is_request_context);
     let compactable = messages
         .iter()
         .enumerate()
@@ -211,9 +290,8 @@ pub(super) fn fallback_summary(messages: &[CanonicalMessage]) -> String {
 mod tests {
     use super::*;
     use crate::model::{
-        project_messages, project_request_context_once, CanonicalMessage, CheckpointId,
-        ContentPart, ConversationId, ModelSpec, Origin, PromptSpec, Role, RunAction, RunId,
-        RunKind,
+        project_messages, project_request_context_once, CanonicalMessage, CheckpointId, ContentPart,
+        ConversationId, ModelSpec, Origin, PromptSpec, Role, RunAction, RunId, RunKind, ToolDefinition,
     };
 
     fn prepared(context_window_tokens: u64) -> PreparedRun {
@@ -234,6 +312,22 @@ mod tests {
             base_checkpoint_id: CheckpointId(1),
             request_context_override: None,
         }
+    }
+
+    fn anchor(
+        prepared: &PreparedRun,
+        prefix: &[ProjectedMessage],
+        tokens: u64,
+    ) -> ContextUsageAnchor {
+        ContextUsageAnchor::from_usage(
+            prepared,
+            prefix,
+            Usage {
+                context_input_tokens: Some(tokens),
+                ..Default::default()
+            },
+        )
+        .unwrap()
     }
 
     #[test]
@@ -275,14 +369,12 @@ mod tests {
             "hello",
         )];
         let projected = project_messages(&messages).unwrap();
-        let anchor = ContextUsageAnchor {
-            context_input_tokens: 947_797,
-            message_count: 1,
-        };
+        let prepared = prepared(1_000_000);
+        let anchor = anchor(&prepared, &projected, 947_797);
         assert!(should_compact(
-            &prepared(1_000_000),
+            &prepared,
             &projected,
-            Some(anchor)
+            Some(&anchor)
         ));
     }
 
@@ -409,20 +501,18 @@ mod tests {
             CanonicalMessage::text("new", Role::User, Origin::Runtime, "short follow-up"),
         ];
         let projected = project_messages(&messages).unwrap();
-        let anchor = ContextUsageAnchor {
-            context_input_tokens: 103_904,
-            message_count: 1,
-        };
+        let prepared = prepared(200_000);
+        let anchor = anchor(&prepared, &projected[..1], 103_904);
         let expected = 103_904 + estimate_projected_messages_tokens(&projected[1..]);
 
         assert_eq!(
-            estimated_tokens(&prepared(200_000), &projected, Some(anchor)),
+            estimated_tokens(&prepared, &projected, Some(&anchor)),
             expected
         );
         assert!(!should_compact(
-            &prepared(200_000),
+            &prepared,
             &projected,
-            Some(anchor)
+            Some(&anchor)
         ));
     }
 
@@ -433,14 +523,13 @@ mod tests {
             CanonicalMessage::text("new", Role::User, Origin::Runtime, "x".repeat(80_000)),
         ];
         let projected = project_messages(&messages).unwrap();
+        let prepared = prepared(200_000);
+        let anchor = anchor(&prepared, &projected[..1], 180_000);
 
         assert!(should_compact(
-            &prepared(200_000),
+            &prepared,
             &projected,
-            Some(ContextUsageAnchor {
-                context_input_tokens: 180_000,
-                message_count: 1,
-            })
+            Some(&anchor)
         ));
     }
 
@@ -470,23 +559,24 @@ mod tests {
             "x".repeat(40_000),
         )];
         let projected = project_messages(&messages).unwrap();
-        let expected = estimate_context_tokens(&prepared(200_000).prompt, &projected);
+        let prepared = prepared(200_000);
+        let expected = estimate_context_tokens(&prepared.prompt, &projected);
+        let mut longer = projected.clone();
+        longer.push(user("extra", "not present"));
+        let anchor = anchor(&prepared, &longer, 1);
 
         assert_eq!(
             estimated_tokens(
-                &prepared(200_000),
+                &prepared,
                 &projected,
-                Some(ContextUsageAnchor {
-                    context_input_tokens: 1,
-                    message_count: 2,
-                })
+                Some(&anchor)
             ),
             expected
         );
     }
 
     #[test]
-    fn compacted_history_is_validated_against_the_same_budget() {
+    fn compacted_history_uses_the_same_estimation_budget() {
         let messages = vec![CanonicalMessage::text(
             "user",
             Role::User,
@@ -500,12 +590,13 @@ mod tests {
         assert!(context_budget(window - 10) < estimated);
 
         assert_eq!(
-            validate_compacted(&prepared(window), &projected),
-            Ok(estimated)
+            compaction_estimate(&prepared(window), &projected, None),
+            None
         );
-        assert!(validate_compacted(&prepared(window - 10), &projected)
-            .unwrap_err()
-            .contains("context overflow after compaction"));
+        assert_eq!(
+            compaction_estimate(&prepared(window - 10), &projected, None),
+            Some(estimated)
+        );
     }
 
     #[test]
@@ -520,15 +611,151 @@ mod tests {
 
         let raw = project_messages(std::slice::from_ref(&full)).unwrap();
         assert!(
-            validate_compacted(&prepared, &raw).is_err(),
+            compaction_estimate(&prepared, &raw, None).is_some(),
             "the persisted full catalogue alone must overflow the budget"
         );
 
         let compact = project_request_context_once(&[full], Some("compact catalogue"));
         let projected = project_messages(&compact).unwrap();
         assert!(
-            validate_compacted(&prepared, &projected).is_ok(),
+            compaction_estimate(&prepared, &projected, None).is_none(),
             "the compact projection must fit the same budget"
         );
+    }
+
+    #[test]
+    fn equal_message_counts_do_not_prove_a_matching_prefix() {
+        let prepared = prepared(200_000);
+        let prefix = vec![user("same-id", "original catalogue")];
+        let anchor = anchor(&prepared, &prefix, 190_000);
+        let changed = vec![user("same-id", "replacement catalogue")];
+        assert_eq!(
+            estimated_tokens(&prepared, &changed, Some(&anchor)),
+            estimate_context_tokens(&prepared.prompt, &changed)
+        );
+        assert!(!should_compact(&prepared, &changed, Some(&anchor)));
+    }
+
+    #[test]
+    fn usage_anchor_is_invalidated_by_run_conversation_model_and_prompt_changes() {
+        let prepared = prepared(200_000);
+        let messages = vec![user("user", "hello")];
+        let anchor = anchor(&prepared, &messages, 190_000);
+        let mut variants = vec![prepared.clone(); 6];
+        variants[0].conversation_id = ConversationId::new("other-chat");
+        variants[1].run_id = RunId::new("other-run");
+        variants[2].model.model_id = "other-model".into();
+        variants[3].prompt.instructions = "different-mode".into();
+        variants[4].prompt.tools.push(ToolDefinition {
+            name: "Read".into(),
+            description: "Read a file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        });
+        variants[5].action = RunAction::Compact;
+        for changed in variants {
+            assert_eq!(
+                estimated_tokens(&changed, &messages, Some(&anchor)),
+                estimate_context_tokens(&changed.prompt, &messages)
+            );
+        }
+    }
+
+    #[test]
+    fn empty_conversations_summaries_and_missing_usage_cannot_create_anchors() {
+        let mut prepared = prepared(200_000);
+        let messages = vec![user("user", "hello")];
+        let usage = Usage {
+            context_input_tokens: Some(100),
+            ..Default::default()
+        };
+        assert!(ContextUsageAnchor::from_usage(&prepared, &messages, Usage::default()).is_none());
+        prepared.action = RunAction::Compact;
+        assert!(ContextUsageAnchor::from_usage(&prepared, &messages, usage).is_none());
+        prepared.action = RunAction::Start;
+        prepared.conversation_id = ConversationId::new("");
+        assert!(ContextUsageAnchor::from_usage(&prepared, &messages, usage).is_none());
+    }
+
+    #[test]
+    fn measured_transient_tails_are_neither_recounted_nor_assumed_persisted() {
+        let prepared = prepared(200_000);
+        let persisted = vec![user("user", "hello"), assistant("assistant", "answer")];
+        let sent = super::super::history::user_terminated(
+            persisted.clone(),
+            "runtime:continue",
+            "Continue from where you left off.",
+        );
+        let anchor = anchor(&prepared, &sent, 500);
+        assert_eq!(estimated_tokens(&prepared, &sent, Some(&anchor)), 500);
+        let mut extended = sent.clone();
+        extended.push(user("follow-up", "next"));
+        assert_eq!(
+            estimated_tokens(&prepared, &extended, Some(&anchor)),
+            500 + estimate_projected_messages_tokens(&extended[sent.len()..])
+        );
+        let mut without_tail = persisted;
+        without_tail.push(user("follow-up", "next"));
+        assert_eq!(
+            estimated_tokens(&prepared, &without_tail, Some(&anchor)),
+            estimate_context_tokens(&prepared.prompt, &without_tail)
+        );
+    }
+
+    #[test]
+    fn temporary_tail_can_cross_the_total_input_budget() {
+        let history = vec![user("user", "hello"), assistant("assistant", "answer")];
+        let sent = super::super::history::user_terminated(
+            history.clone(),
+            "runtime:continue",
+            "Continue from where you left off.",
+        );
+        let estimated = estimate_projected_messages_tokens(&history);
+        let prepared = prepared(estimated.div_ceil(9) * 10);
+        assert!(!should_compact(&prepared, &history, None));
+        assert!(should_compact(&prepared, &sent, None));
+    }
+
+    #[test]
+    fn fixed_input_is_not_compactable_and_diagnostics_contain_only_sizes() {
+        let mut prepared = prepared(20);
+        prepared.prompt.instructions = "private instructions".into();
+        prepared.prompt.tools.push(ToolDefinition {
+            name: "SecretTool".into(),
+            description: "private schema".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        });
+        prepared.initial_messages = vec![
+            CanonicalMessage::text(
+                "request-context:latest",
+                Role::User,
+                Origin::Prompt,
+                "private catalogue",
+            ),
+            CanonicalMessage::text("user", Role::User, Origin::User, "private user input"),
+        ];
+        assert!(!has_compactable_history(&prepared, &prepared.initial_messages));
+        let mut messages = project_messages(&prepared.initial_messages).unwrap();
+        messages.push(user("runtime:continue", "private transient tail"));
+        let diagnostic = overflow_message(&prepared, &messages, true);
+        for field in [
+            "instructions=",
+            "tools=",
+            "request_context=",
+            "current_input=",
+            "history=",
+            "transient_tail=",
+        ] {
+            assert!(diagnostic.contains(field));
+        }
+        assert!(!diagnostic.contains("private"));
+        assert!(!diagnostic.contains("SecretTool"));
+        let mut with_history = prepared.initial_messages.clone();
+        with_history.push(CanonicalMessage::text(
+            "history",
+            Role::User,
+            Origin::User,
+            "past turn",
+        ));
+        assert!(has_compactable_history(&prepared, &with_history));
     }
 }

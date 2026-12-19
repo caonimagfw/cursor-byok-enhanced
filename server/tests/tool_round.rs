@@ -67,6 +67,8 @@ fn mcp_context(server: &str, provider: &str, tool: &str) -> ExecContext {
             provider_identifier: provider.into(),
             tool_name: tool.into(),
             description: "fixture MCP tool".into(),
+            requires_discovery: false,
+            discovered: Default::default(),
         },
     );
     context
@@ -306,6 +308,131 @@ async fn call_mcp_tool_uses_the_request_descriptor_and_returns_client_errors_to_
     };
     assert_eq!(completion.result().content, "invalid browser arguments");
     assert!(completion.result().is_error);
+}
+
+#[tokio::test]
+async fn meta_only_mcp_queries_bind_the_real_wire_before_calling() {
+    let runtime = CursorToolRuntime::default();
+    let dispatcher = ToolDispatcher::new(runtime.clone());
+    let completed = HashSet::new();
+    let started = HashSet::new();
+    let mut context = mcp_context("docs-server", "Docs", "search");
+    let key = ("docs-server".into(), "search".into());
+    context.mcp_routes.get_mut(&key).unwrap().requires_discovery = true;
+    let mut invocation = call("before-discovery", "CallMcpTool");
+    invocation.arguments = json!({
+        "server": "docs-server",
+        "toolName": "search",
+        "arguments": {},
+    });
+    let requests = dispatcher
+        .start_batch(
+            &[invocation.clone()],
+            ToolBatchState {
+                completed: &completed,
+                started: &started,
+                response_text: "",
+                response_thinking: "",
+            },
+            &[],
+            &BTreeMap::new(),
+            &context,
+        )
+        .await
+        .unwrap();
+    let failure = requests[0].completion.as_ref().unwrap();
+    assert!(failure.result().is_error);
+    assert!(failure.result().content.contains("call GetMcpTools"));
+    assert!(requests[0].messages.is_empty());
+
+    let mut discovery = call("discover-docs", "GetMcpTools");
+    discovery.arguments = json!({"server": "docs-server", "toolName": "search"});
+    let requests = dispatcher
+        .start_batch(
+            &[discovery],
+            ToolBatchState {
+                completed: &completed,
+                started: &started,
+                response_text: "",
+                response_thinking: "",
+            },
+            &[],
+            &BTreeMap::new(),
+            &context,
+        )
+        .await
+        .unwrap();
+    let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) =
+        requests[0].messages[1].message.as_ref()
+    else {
+        panic!("expected MCP state request");
+    };
+    let definition = pb::McpToolDefinition {
+        name: "custom.actual.wire".into(),
+        provider_identifier: "Docs".into(),
+        tool_name: "search".into(),
+        input_schema_json: Some("{\"type\":\"object\"}".into()),
+        ..Default::default()
+    };
+    let event = codec::client_event(
+        &pb::ExecClientMessage {
+            id: exec.id,
+            message: Some(pb::exec_client_message::Message::McpStateExecResult(
+                pb::McpStateExecResult {
+                    result: Some(pb::mcp_state_exec_result::Result::Success(
+                        pb::McpStateSuccess {
+                            servers: vec![pb::McpStateServer {
+                                server_name: "Docs".into(),
+                                server_identifier: "docs-server".into(),
+                                status: Some("ready".into()),
+                                tools: vec![definition.clone()],
+                                ..Default::default()
+                            }],
+                        },
+                    )),
+                },
+            )),
+            ..Default::default()
+        },
+        &runtime,
+    )
+    .await
+    .unwrap();
+    let codec::ClientExecEvent::Completed(completion) = event else {
+        panic!("expected discovery completion");
+    };
+    assert!(!completion.result().is_error);
+    assert_eq!(context.mcp_routes[&key].discovered.get(), Some(&definition));
+
+    invocation.call_id = "after-discovery".into();
+    let requests = dispatcher
+        .start_batch(
+            &[invocation],
+            ToolBatchState {
+                completed: &completed,
+                started: &started,
+                response_text: "",
+                response_thinking: "",
+            },
+            &[],
+            &BTreeMap::new(),
+            &context,
+        )
+        .await
+        .unwrap();
+    let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) =
+        requests[0].messages[1].message.as_ref()
+    else {
+        panic!("expected resolved MCP call");
+    };
+    let Some(pb::exec_server_message::Message::McpArgs(args)) = exec.message.as_ref() else {
+        panic!("expected MCP arguments");
+    };
+    assert_eq!(args.name, "custom.actual.wire");
+    assert_eq!(args.provider_identifier, "Docs");
+    assert_eq!(args.tool_name, "search");
+    assert_eq!(args.server_identifier, "docs-server");
+    assert_eq!(context.mcp_routes.len(), 1);
 }
 
 #[tokio::test]

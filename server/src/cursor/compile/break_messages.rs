@@ -246,13 +246,11 @@ pub(super) fn compile_request_context_text(
 
 pub(super) fn compile_request_context(
     event_id: &str,
-    request_context: &pb::RequestContext,
+    text: &str,
     history: &[CanonicalMessage],
-    mcp_mode: context::McpCatalogMode,
-) -> Result<Option<CanonicalMessage>> {
-    let text = compile_request_context_text(request_context, mcp_mode)?;
+) -> Option<CanonicalMessage> {
     if text.is_empty() {
-        return Ok(None);
+        return None;
     }
     let message = CanonicalMessage::text(
         format!("request-context:{event_id}"),
@@ -260,7 +258,7 @@ pub(super) fn compile_request_context(
         Origin::Prompt,
         text,
     );
-    Ok(should_project_request_context(history, &message).then_some(message))
+    should_project_request_context(history, &message).then_some(message)
 }
 
 fn should_project_request_context(

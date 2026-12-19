@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.40**，对应插件 `0.2.90`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.41**，对应插件 `0.2.93`（桌面端 1.0.6）。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -16,7 +16,7 @@
 | Statsig / 目录 | 后台任务 gate、agent host gate、djb2 十进制、`LocalCatalogOnly`、Auto 隐藏、合并降级 | `cursor/services/analytics.rs`、`cursor/services/model_catalog.rs` |
 | 子代理完成 | header 兼容、结构校验、5 分钟去重、活跃流注入 / 重放 / 唤醒、状态回写 | `cursor/compile/*`、`cursor/conversation/*`、`cursor/checkpoint/*` |
 | MCP 大目录 | 子代理超过 8,000 tokens 时紧凑渲染；投影只保留最新 request-context | `cursor/compile/context.rs`、`model/projection.rs`、`run/engine.rs` |
-| 存储 | 目录原子替换；轻量内存库；端口持久化；Read 图片 Blob 同步与 Step 引用边 | `store/models.rs`、`store/sqlite.rs`、`conversation/output.rs`、`checkpoint/turns.rs` |
+| 存储 | 目录原子替换；轻量内存库；端口持久化；Read 图片 Blob 同步与 Step 引用边；`0010` 生命周期索引、非详细请求体零序列化、详细日志 7 天自动到期、分批 blob 引用标记清除（`--gc-blobs`）、轻量模式按 `memoryLimitMB` 回收空闲会话 | `store/models.rs`、`store/sqlite.rs`、`store/llm_calls.rs`、`store/cas.rs`、`store/storage.rs`、`migrations/0010_cache_lifecycle.sql`、`bin/cursor-magpie-bridge.rs`、`conversation/output.rs`、`checkpoint/turns.rs` |
 | Linux | 用户级证书信任判定；vendored OpenSSL | `local_app/ca/mod.rs`、`server/Cargo.toml`、`Cargo.lock` |
 
 ---
@@ -126,7 +126,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 
 ```text
 参数：
-  --version          → 输出 0.2.40
+  --version          → 输出 0.2.41
   --help / 无参数     → 用法
   --init-ca          → 初始化本地 CA（不修改系统信任）
   CONNECTION.json    → 正常启动（models 可为空数组，model 可为空字符串）
@@ -146,7 +146,7 @@ agent-host 运行可能不给 `UserMessage` 分配 `message_id`。增强版在�
 - `endpoint` 映射：空 → OpenAI（历史默认 Responses）、`chat` → `/v1/chat/completions`、`responses` → `/v1/responses`、`anthropic` → Anthropic Messages；`anthropic` 同时写入 `anthropic_thinking_effort: "none"`，桥接模型不继承桌面端的 `xhigh` 默认，只透传 Cursor 请求里的 effort / thinking；
 - 目录顺序沿用 `effective.json`（控制台 `modelOrder` 应用后的顺序），不再把选中模型强行排到第一位；
 - 选中模型（`connection.json` 的 `model`）写入 `service_settings.bridge_default_model_hash`，`GetDefaultModel` / `GetDefaultModelForCli` 优先按该哈希选择默认模型，哈希不存在或失效时回退目录第一行；`model` 为空时清除该哈希（空目录时默认模型为空）；
-- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.40`。
+- `display_name` 取 `name` 第一个 ` · ` 之前的部分；`group_name = "Magpie"`；`User-Agent = cursor-magpie-bridge/0.2.41`。
 
 运行期间每 2 秒读取连接文件：内容变化且校验通过才更新默认模型哈希并调用 `replace_bridge_models` 原子替换；空目录会清空模型表并允许待机；失败保留上一份完整目录并输出 `catalogue update failed`。成功输出 `{"event":"catalogue","models":N}`。首次启动时若目录为空，输出 `ready` 的 `models` 为 0，后续 Magpie 写入模型目录后按同一热更新路径加载。
 
@@ -307,10 +307,11 @@ is_background =
 
 `compile/context.rs`：
 
-- 仅当 `subagent_type_name.is_some()` 且完整 MCP 目录估算超过 `MCP_CATALOG_COMPACT_TOKENS = 8_000` 时进入 Compact；
+- 根运行与子代理使用同一阈值：完整 MCP 目录估算超过 `MCP_CATALOG_COMPACT_TOKENS = 8_000` 时进入 Compact；
 - Compact 输出 server 标识、工具名与首行用途（最多 120 字符），省略 `<input_schema>` 与 `<definition_path>`；
 - 引导模型先调用 `GetMcpTools` 获取参数 schema，再调用 `CallMcpTool`；
-- 根运行与小目录保持 Full 渲染；
+- 小目录保持 Full 渲染；
+- `meta_covered_tools()` 按 (wire name, provider_identifier, tool_name) 完整身份判定 `<mcp_meta_tools>` 已覆盖的直调工具（Compact 一律覆盖，Full 仅在描述符带 schema 时覆盖），`run.rs` 在模式含 `CallMcpTool` 与 `GetMcpTools` 时将其从 `tools[]` 移除，路由映射 `dynamic` 保持完整；
 - 客户端不一定会设置 `enabled` 标志，阈值判断不依赖它。
 
 ### 5.2 投影只保留最新请求上下文

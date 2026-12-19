@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU32, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
 };
 
@@ -59,6 +59,8 @@ pub struct McpRoute {
     pub provider_identifier: String,
     pub tool_name: String,
     pub description: String,
+    pub requires_discovery: bool,
+    pub discovered: Arc<OnceLock<pb::McpToolDefinition>>,
 }
 
 #[derive(Clone, Debug)]

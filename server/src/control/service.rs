@@ -28,8 +28,9 @@ use crate::{
     plugin::{PluginDescriptor, PluginRegistry, PluginRuntime, PluginRuntimeStatus},
     provider::{is_valid_response_event, ModelEvent, Provider},
     store::{
-        CommitSettings, DesktopSettings, ExternalApiSettings, PortSettings, ProxySettings,
-        ProxySettingsInput, StatisticsStorage, Store, TabSettings, TokenPricingSettings,
+        BlobGcResult, CacheUsage, CommitSettings, DesktopSettings, ExternalApiSettings,
+        PortSettings, ProxySettings, ProxySettingsInput, StatisticsStorage, Store, TabSettings,
+        TokenPricingSettings,
     },
     Error, Result,
 };
@@ -721,6 +722,18 @@ impl ControlService {
 
     pub async fn clear_all_statistics_storage(&self) -> Result<StatisticsStorage> {
         self.store.clear_all_statistics_storage().await
+    }
+
+    pub async fn cache_usage(&self) -> Result<CacheUsage> {
+        self.store.cache_usage().await
+    }
+
+    pub async fn gc_unreferenced_blobs(
+        &self,
+        grace_ms: i64,
+        batch_size: usize,
+    ) -> Result<BlobGcResult> {
+        self.store.gc_unreferenced_blobs(grace_ms, batch_size).await
     }
 
     pub async fn proxy_settings(&self) -> Result<ProxySettings> {

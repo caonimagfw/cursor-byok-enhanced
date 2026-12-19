@@ -16,7 +16,7 @@ const GREP_LIST_LIMIT: usize = 300;
 const GLOB_FILE_LIMIT: usize = 200;
 const EDIT_RESULT_LIMIT: usize = 32 * KIB;
 const PATCH_EDIT_RESULT_LIMIT: usize = 4 * KIB;
-const MCP_TEXT_LIMIT: usize = 32 * KIB;
+pub(super) const MCP_TEXT_LIMIT: usize = 32 * KIB;
 const MCP_CONTENT_ITEM_LIMIT: usize = 20;
 const MCP_STRUCTURED_LIMIT: usize = 32 * KIB;
 const MCP_BINARY_LIMIT: usize = 32 * KIB;
@@ -43,7 +43,16 @@ pub(super) fn tool_completion(
         Tool::McpToolCall(tool) => gate_mcp(tool),
         Tool::ListMcpResourcesToolCall(tool) => gate_mcp_resources(tool),
         Tool::ReadMcpResourceToolCall(tool) => gate_mcp_resource(tool),
-        Tool::GetMcpToolsToolCall(tool) => gate_mcp_tools(tool),
+        Tool::GetMcpToolsToolCall(tool) => {
+            gate_mcp_tools(tool);
+            if let Some(pb::get_mcp_tools_agent_result::Result::Success(success)) = tool
+                .result
+                .as_ref()
+                .and_then(|result| result.result.as_ref())
+            {
+                *content = success.content.clone();
+            }
+        }
         Tool::WebFetchToolCall(tool) => gate_web_fetch(tool),
         Tool::WebSearchToolCall(tool) => gate_web_search(tool),
         Tool::GenerateImageToolCall(tool) => gate_generate_image(tool),
@@ -557,7 +566,7 @@ fn gate_mcp_tools(tool: &mut pb::GetMcpToolsToolCall) {
     else {
         return;
     };
-    success.content = truncate_text("GetMcpTools", &success.content, MCP_TEXT_LIMIT);
+    success.content = limit_tool_result_text("GetMcpTools", &success.content);
 }
 
 fn gate_web_fetch(tool: &mut pb::WebFetchToolCall) {
@@ -893,5 +902,47 @@ mod tests {
                  showing 200 of 250 resources]"
             )
         );
+    }
+
+    #[test]
+    fn discovery_gate_and_replay_keep_the_same_complete_result() {
+        for bytes in [MCP_TEXT_LIMIT - 1, MCP_TEXT_LIMIT, MCP_TEXT_LIMIT + 1] {
+            let prefix = "{\"padding\":\"";
+            let suffix = "\"}";
+            let original = format!(
+                "{prefix}{}{suffix}",
+                "x".repeat(bytes - prefix.len() - suffix.len())
+            );
+            let mut tool = pb::tool_call::Tool::GetMcpToolsToolCall(pb::GetMcpToolsToolCall {
+                args: None,
+                result: Some(pb::GetMcpToolsAgentResult {
+                    result: Some(pb::get_mcp_tools_agent_result::Result::Success(
+                        pb::GetMcpToolsSuccess {
+                            content: original.clone(),
+                            output_file_path: None,
+                        },
+                    )),
+                }),
+            });
+            let mut content = original.clone();
+            tool_completion("GetMcpTools", &mut tool, &mut content);
+            assert!(content.len() <= MCP_TEXT_LIMIT);
+            let value: serde_json::Value = serde_json::from_str(&content).unwrap();
+            assert_eq!(content, limit_tool_result_text("GetMcpTools", &content));
+            if bytes <= MCP_TEXT_LIMIT {
+                assert_eq!(content, original);
+            } else {
+                assert_eq!(value["error"], "incomplete_discovery_result");
+            }
+            let pb::tool_call::Tool::GetMcpToolsToolCall(tool) = tool else {
+                panic!("expected discovery result");
+            };
+            let pb::get_mcp_tools_agent_result::Result::Success(success) =
+                tool.result.unwrap().result.unwrap()
+            else {
+                panic!("expected discovery content");
+            };
+            assert_eq!(success.content, content);
+        }
     }
 }

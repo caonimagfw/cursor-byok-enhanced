@@ -7,6 +7,9 @@ pub(crate) fn limit_tool_result_text(name: &str, content: &str) -> String {
     let Some(limit) = replay_limit(name) else {
         return content.to_string();
     };
+    if name.trim() == "GetMcpTools" {
+        return recover_mcp_discovery(content, limit);
+    }
     let content = match name.trim() {
         "GenerateImage" => compact_generate_image(content),
         "Shell" => compact_shell(content),
@@ -17,6 +20,23 @@ pub(crate) fn limit_tool_result_text(name: &str, content: &str) -> String {
     }
     .unwrap_or_else(|| content.to_string());
     truncate_replay_text(name, &content, limit)
+}
+
+fn recover_mcp_discovery(content: &str, limit: usize) -> String {
+    let trimmed = content.trim_start();
+    let malformed = serde_json::from_str::<Value>(content).is_err();
+    let incomplete = malformed
+        && (trimmed.starts_with('{')
+            || trimmed.starts_with('[')
+            || content.contains("[truncated: GetMcpTools"));
+    if content.len() <= limit && !incomplete {
+        return content.to_string();
+    }
+    serde_json::json!({
+        "error": "incomplete_discovery_result",
+        "message": "The previous GetMcpTools result is incomplete or exceeds the discovery limit. Query GetMcpTools again with server and toolName for a complete definition, or narrow an index query with server or pattern. Do not infer arguments from the discarded result or repeat an oversized exact query without a definition change.",
+    })
+    .to_string()
 }
 
 fn replay_limit(name: &str) -> Option<usize> {
@@ -192,4 +212,80 @@ fn utf8_suffix(value: &str, limit: usize) -> &str {
         start += 1;
     }
     &value[start..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_preserves_complete_json_at_the_byte_limit() {
+        for bytes in [32 * KIB - 1, 32 * KIB] {
+            let content = serde_json::json!({"tools": [], "padding": ""}).to_string();
+            let content = content.replace(
+                "\"padding\":\"\"",
+                &format!("\"padding\":\"{}\"", "x".repeat(bytes - content.len())),
+            );
+            assert_eq!(content.len(), bytes);
+            assert_eq!(limit_tool_result_text("GetMcpTools", &content), content);
+        }
+    }
+
+    #[test]
+    fn discovery_recovers_oversized_and_previously_truncated_results() {
+        let oversized =
+            serde_json::json!({"tools": [], "padding": "x".repeat(32 * KIB)}).to_string();
+        for content in [
+            oversized,
+            "{\"tools\":[{\"inputSchema\":".into(),
+            "{\"tools\":[]}\n\n[truncated: GetMcpTools result exceeded 32768 bytes]".into(),
+        ] {
+            let recovered = limit_tool_result_text("GetMcpTools", &content);
+            assert!(recovered.len() <= 32 * KIB);
+            let value: Value = serde_json::from_str(&recovered).unwrap();
+            assert_eq!(value["error"], "incomplete_discovery_result");
+            assert!(value["message"]
+                .as_str()
+                .unwrap()
+                .contains("server and toolName"));
+            assert_eq!(limit_tool_result_text("GetMcpTools", &recovered), recovered);
+        }
+    }
+
+    #[test]
+    fn discovery_recovers_one_byte_above_the_limit() {
+        let prefix = "{\"padding\":\"";
+        let suffix = "\"}";
+        let content = format!(
+            "{prefix}{}{suffix}",
+            "x".repeat(32 * KIB + 1 - prefix.len() - suffix.len())
+        );
+        assert_eq!(content.len(), 32 * KIB + 1);
+        let value: Value =
+            serde_json::from_str(&limit_tool_result_text("GetMcpTools", &content)).unwrap();
+        assert_eq!(value["error"], "incomplete_discovery_result");
+    }
+
+    #[test]
+    fn discovery_keeps_plain_errors_and_does_not_change_business_results() {
+        let error = "MCP state permission denied";
+        assert_eq!(limit_tool_result_text("GetMcpTools", error), error);
+        let business = "{\"partial\":";
+        assert_eq!(limit_tool_result_text("CallMcpTool", business), business);
+        let oversized = "x".repeat(32 * KIB + 1);
+        let business = limit_tool_result_text("CallMcpTool", &oversized);
+        assert!(business.contains("[truncated: CallMcpTool"));
+        assert!(!business.contains("incomplete_discovery_result"));
+    }
+
+    #[test]
+    fn a_truncation_marker_inside_a_complete_definition_is_not_corruption() {
+        let content = serde_json::json!({
+            "tools": [{
+                "description": "Reports [truncated: GetMcpTools output] in log files",
+                "inputSchema": {"type": "object"},
+            }],
+        }).to_string();
+        assert_eq!(limit_tool_result_text("GetMcpTools", &content), content);
+    }
 }

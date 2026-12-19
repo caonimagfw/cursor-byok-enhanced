@@ -22,6 +22,10 @@ impl PromptCompiler {
         render(&self.assets.mode(mode).runtime, values)
     }
 
+    pub fn has_tool(&self, mode: Mode, name: &str) -> bool {
+        self.assets.mode(mode).tools.iter().any(|tool| tool.name == name)
+    }
+
     pub fn prompt_spec(
         &self,
         mode: Mode,
