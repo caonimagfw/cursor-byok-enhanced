@@ -7,22 +7,46 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Engine tag to build (for example engine-0.2.37)"
+        description: "Engine tag to build and release (for example engine-0.2.41)"
         required: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: engine-release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 env:
   ENGINE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
 jobs:
+  prepare:
+    name: Validate engine tag
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Validate tag format
+        id: meta
+        env:
+          ENGINE_TAG: ${{ env.ENGINE_TAG }}
+        run: |
+          if [[ ! "${ENGINE_TAG}" =~ ^engine-[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid engine tag: ${ENGINE_TAG} (expected engine-X.Y.Z)" >&2
+            exit 1
+          fi
+          echo "version=${ENGINE_TAG#engine-}" >> "${GITHUB_OUTPUT}"
+
   linux:
     name: Linux x64 + arm64
+    needs: prepare
     runs-on: ubuntu-22.04
     container: rust:1-bookworm
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ENGINE_TAG }}
 
       - name: Install build dependencies
         run: |
@@ -45,27 +69,34 @@ jobs:
           rustup target add aarch64-unknown-linux-gnu
           cargo build --locked --release --target aarch64-unknown-linux-gnu -p cursor-server --bin cursor-magpie-bridge
 
-      - name: Package
+      - name: Verify and package
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          version="${ENGINE_TAG#engine-}"
           mkdir -p dist
-          cp target/release/cursor-magpie-bridge "dist/cursor-magpie-bridge-${version}-linux-x64"
-          strip "dist/cursor-magpie-bridge-${version}-linux-x64"
+          cp target/release/cursor-magpie-bridge "dist/cursor-magpie-bridge-${VERSION}-linux-x64"
+          strip "dist/cursor-magpie-bridge-${VERSION}-linux-x64"
+          test "$("dist/cursor-magpie-bridge-${VERSION}-linux-x64" --version)" = "${VERSION}"
           cp target/aarch64-unknown-linux-gnu/release/cursor-magpie-bridge \
-            "dist/cursor-magpie-bridge-${version}-linux-arm64"
-          aarch64-linux-gnu-strip "dist/cursor-magpie-bridge-${version}-linux-arm64"
+            "dist/cursor-magpie-bridge-${VERSION}-linux-arm64"
+          aarch64-linux-gnu-strip "dist/cursor-magpie-bridge-${VERSION}-linux-arm64"
+          strings "dist/cursor-magpie-bridge-${VERSION}-linux-arm64" | grep -Fxq "${VERSION}"
           ls -la dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: engine-linux
           path: dist/*
+          if-no-files-found: error
 
   macos:
     name: macOS arm64 + x64
+    needs: prepare
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ENGINE_TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -82,27 +113,34 @@ jobs:
           CMAKE_OSX_ARCHITECTURES: x86_64
         run: cargo build --locked --release --target x86_64-apple-darwin -p cursor-server --bin cursor-magpie-bridge
 
-      - name: Package
+      - name: Verify and package
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          version="${ENGINE_TAG#engine-}"
           mkdir -p dist
-          cp target/release/cursor-magpie-bridge "dist/cursor-magpie-bridge-${version}-darwin-arm64"
+          cp target/release/cursor-magpie-bridge "dist/cursor-magpie-bridge-${VERSION}-darwin-arm64"
           cp target/x86_64-apple-darwin/release/cursor-magpie-bridge \
-            "dist/cursor-magpie-bridge-${version}-darwin-x64"
-          codesign --force --sign - --timestamp=none "dist/cursor-magpie-bridge-${version}-darwin-arm64"
-          codesign --force --sign - --timestamp=none "dist/cursor-magpie-bridge-${version}-darwin-x64"
+            "dist/cursor-magpie-bridge-${VERSION}-darwin-x64"
+          codesign --force --sign - --timestamp=none "dist/cursor-magpie-bridge-${VERSION}-darwin-arm64"
+          codesign --force --sign - --timestamp=none "dist/cursor-magpie-bridge-${VERSION}-darwin-x64"
+          test "$("dist/cursor-magpie-bridge-${VERSION}-darwin-arm64" --version)" = "${VERSION}"
+          strings "dist/cursor-magpie-bridge-${VERSION}-darwin-x64" | grep -Fxq "${VERSION}"
           ls -la dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: engine-macos
           path: dist/*
+          if-no-files-found: error
 
   windows:
     name: Windows x64 (mingw cross-build)
+    needs: prepare
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.ENGINE_TAG }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -120,15 +158,87 @@ jobs:
           CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
         run: cargo build --locked --release --target x86_64-pc-windows-gnu -p cursor-server --bin cursor-magpie-bridge
 
-      - name: Package
+      - name: Verify and package
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          version="${ENGINE_TAG#engine-}"
           mkdir -p dist
           cp target/x86_64-pc-windows-gnu/release/cursor-magpie-bridge.exe \
-            "dist/cursor-magpie-bridge-${version}-win32-x64.exe"
+            "dist/cursor-magpie-bridge-${VERSION}-win32-x64.exe"
+          strings "dist/cursor-magpie-bridge-${VERSION}-win32-x64.exe" | grep -Fxq "${VERSION}"
           ls -la dist
 
       - uses: actions/upload-artifact@v4
         with:
           name: engine-windows
           path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, linux, macos, windows]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: engine-*
+          path: raw
+          merge-multiple: true
+
+      - name: Compress binaries and generate checksums
+        env:
+          ENGINE_TAG: ${{ env.ENGINE_TAG }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p release-assets
+          # SHA-256 covers the uncompressed executable, matching plugin integrity.json.
+          (cd raw && sha256sum \
+            "cursor-magpie-bridge-${VERSION}-darwin-arm64" \
+            "cursor-magpie-bridge-${VERSION}-darwin-x64" \
+            "cursor-magpie-bridge-${VERSION}-win32-x64.exe" \
+            "cursor-magpie-bridge-${VERSION}-linux-x64" \
+            "cursor-magpie-bridge-${VERSION}-linux-arm64") > release-assets/SHA256SUMS.txt
+          for name in \
+            "cursor-magpie-bridge-${VERSION}-darwin-arm64" \
+            "cursor-magpie-bridge-${VERSION}-darwin-x64" \
+            "cursor-magpie-bridge-${VERSION}-win32-x64.exe" \
+            "cursor-magpie-bridge-${VERSION}-linux-x64" \
+            "cursor-magpie-bridge-${VERSION}-linux-arm64"; do
+            gzip -9 -n -c "raw/${name}" > "release-assets/${name}.gz"
+          done
+          {
+            echo "Engine release \`${ENGINE_TAG}\` for \`cursor-magpie-bridge\` (${VERSION})."
+            echo
+            echo "Uncompressed executable SHA-256 (for plugin \`integrity.json\`):"
+            echo
+            echo '```text'
+            cat release-assets/SHA256SUMS.txt
+            echo '```'
+          } > notes.md
+          ls -la release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENGINE_TAG: ${{ env.ENGINE_TAG }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          # Keep --latest=false so desktop app v* releases remain the repository's Latest release.
+          if gh release view "${ENGINE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${ENGINE_TAG}" release-assets/* --clobber --repo "${GITHUB_REPOSITORY}"
+            gh release edit "${ENGINE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Engine ${ENGINE_TAG}" \
+              --notes-file notes.md \
+              --draft=false \
+              --prerelease=false \
+              --latest=false
+          else
+            gh release create "${ENGINE_TAG}" release-assets/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "Engine ${ENGINE_TAG}" \
+              --notes-file notes.md \
+              --latest=false
+          fi
