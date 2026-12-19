@@ -241,7 +241,10 @@ pub(super) fn overflow_message(
     )
 }
 
-pub(super) fn has_compactable_history(prepared: &PreparedRun, messages: &[CanonicalMessage]) -> bool {
+pub(super) fn has_compactable_history(
+    prepared: &PreparedRun,
+    messages: &[CanonicalMessage],
+) -> bool {
     let current_ids = prepared
         .initial_messages
         .iter()
@@ -290,8 +293,9 @@ pub(super) fn fallback_summary(messages: &[CanonicalMessage]) -> String {
 mod tests {
     use super::*;
     use crate::model::{
-        project_messages, project_request_context_once, CanonicalMessage, CheckpointId, ContentPart,
-        ConversationId, ModelSpec, Origin, PromptSpec, Role, RunAction, RunId, RunKind, ToolDefinition,
+        project_messages, project_request_context_once, CanonicalMessage, CheckpointId,
+        ContentPart, ConversationId, ModelSpec, Origin, PromptSpec, Role, RunAction, RunId,
+        RunKind, ToolDefinition,
     };
 
     fn prepared(context_window_tokens: u64) -> PreparedRun {
@@ -371,11 +375,7 @@ mod tests {
         let projected = project_messages(&messages).unwrap();
         let prepared = prepared(1_000_000);
         let anchor = anchor(&prepared, &projected, 947_797);
-        assert!(should_compact(
-            &prepared,
-            &projected,
-            Some(&anchor)
-        ));
+        assert!(should_compact(&prepared, &projected, Some(&anchor)));
     }
 
     #[test]
@@ -509,11 +509,7 @@ mod tests {
             estimated_tokens(&prepared, &projected, Some(&anchor)),
             expected
         );
-        assert!(!should_compact(
-            &prepared,
-            &projected,
-            Some(&anchor)
-        ));
+        assert!(!should_compact(&prepared, &projected, Some(&anchor)));
     }
 
     #[test]
@@ -526,11 +522,7 @@ mod tests {
         let prepared = prepared(200_000);
         let anchor = anchor(&prepared, &projected[..1], 180_000);
 
-        assert!(should_compact(
-            &prepared,
-            &projected,
-            Some(&anchor)
-        ));
+        assert!(should_compact(&prepared, &projected, Some(&anchor)));
     }
 
     #[test]
@@ -566,11 +558,7 @@ mod tests {
         let anchor = anchor(&prepared, &longer, 1);
 
         assert_eq!(
-            estimated_tokens(
-                &prepared,
-                &projected,
-                Some(&anchor)
-            ),
+            estimated_tokens(&prepared, &projected, Some(&anchor)),
             expected
         );
     }
@@ -733,7 +721,10 @@ mod tests {
             ),
             CanonicalMessage::text("user", Role::User, Origin::User, "private user input"),
         ];
-        assert!(!has_compactable_history(&prepared, &prepared.initial_messages));
+        assert!(!has_compactable_history(
+            &prepared,
+            &prepared.initial_messages
+        ));
         let mut messages = project_messages(&prepared.initial_messages).unwrap();
         messages.push(user("runtime:continue", "private transient tail"));
         let diagnostic = overflow_message(&prepared, &messages, true);

@@ -234,7 +234,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
         }
-        println!("{}", json!({"deleted": deleted, "visitedRoots": visited_roots}));
+        println!(
+            "{}",
+            json!({"deleted": deleted, "visitedRoots": visited_roots})
+        );
         return Ok(());
     }
     let path = PathBuf::from(argument.unwrap());
@@ -252,7 +255,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let env_memory_limit_mb = std::env::var("CURSOR_BRIDGE_MEMORY_LIMIT_MB")
         .ok()
         .and_then(|value| value.parse::<u64>().ok());
-    let mut memory_limit_mb = normalize_memory_limit_mb(file_memory_limit_mb.or(env_memory_limit_mb));
+    let mut memory_limit_mb =
+        normalize_memory_limit_mb(file_memory_limit_mb.or(env_memory_limit_mb));
     let mut traces_retention_days = file_traces_days.unwrap_or(7).max(0);
     let BridgeCatalogue {
         inputs,

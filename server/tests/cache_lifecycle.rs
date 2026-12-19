@@ -7,7 +7,7 @@ use cursor_server::{
         CanonicalMessage, ConversationId, MessageContent, Origin, Role, ToolImageReference,
         ToolResultContent,
     },
-    store::{BlobEdge},
+    store::BlobEdge,
 };
 
 #[tokio::test]
@@ -29,7 +29,11 @@ async fn evicted_conversation_restores_from_imported_checkpoint() {
         .await
         .unwrap();
     assert_eq!(evicted, 1);
-    assert!(store.conversation(&conversation_id).await.unwrap().is_none());
+    assert!(store
+        .conversation(&conversation_id)
+        .await
+        .unwrap()
+        .is_none());
 
     store
         .import_checkpoint(&conversation_id, &messages)

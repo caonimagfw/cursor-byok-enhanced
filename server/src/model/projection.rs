@@ -35,18 +35,14 @@ pub fn project_request_context_once(
     messages: &[CanonicalMessage],
     override_text: Option<&str>,
 ) -> Vec<CanonicalMessage> {
-    let Some(newest) = messages
-        .iter()
-        .rposition(is_request_context)
-    else {
+    let Some(newest) = messages.iter().rposition(is_request_context) else {
         return messages.to_vec();
     };
     messages
         .iter()
         .enumerate()
         .filter(|(index, message)| {
-            !is_request_context(message)
-                || (*index == newest && override_text != Some(""))
+            !is_request_context(message) || (*index == newest && override_text != Some(""))
         })
         .map(|(index, message)| {
             if index == newest {
@@ -327,10 +323,7 @@ mod tests {
             project_request_context_once(&messages, Some("")),
             vec![messages[1].clone()]
         );
-        assert_eq!(
-            project_request_context_once(&messages, None),
-            messages[1..]
-        );
+        assert_eq!(project_request_context_once(&messages, None), messages[1..]);
         assert_eq!(messages.len(), 3);
     }
 
@@ -348,7 +341,9 @@ mod tests {
                 Role::User,
                 Origin::Prompt,
                 vec![
-                    ContentPart::Text { text: "rules".into() },
+                    ContentPart::Text {
+                        text: "rules".into(),
+                    },
                     ContentPart::Image {
                         mime_type: "image/png".into(),
                         data: vec![1],

@@ -105,11 +105,16 @@ async fn overestimated_fixed_input_is_dispatched_and_can_succeed() {
 async fn explicit_compaction_overflow_is_terminal_without_http_status() {
     let (_directory, store) = fixtures::temp_store().await;
     let provider = fake_provider::FakeProvider::default();
-    provider.push_error(cursor_server::Error::Provider("context_length_exceeded".into()));
+    provider.push_error(cursor_server::Error::Provider(
+        "context_length_exceeded".into(),
+    ));
     let mut prepared = prepared(&store, "compact", "history").await;
     prepared.action = RunAction::Compact;
     let (outcome, compactions) = execute(&store, &provider, prepared).await;
-    assert!(matches!(outcome, RunOutcome::Failed(RunFailure::Protocol(_))));
+    assert!(matches!(
+        outcome,
+        RunOutcome::Failed(RunFailure::Protocol(_))
+    ));
     assert_eq!(compactions, 0);
     assert_eq!(provider.requests().len(), 1);
 }
@@ -171,7 +176,10 @@ async fn fixed_prompt_is_not_compacted_repeatedly_or_rejected_by_estimate() {
         let provider = fake_provider::FakeProvider::default();
         provider.push(response("past answer", 1));
         let seed = prepared(&store, "seed", "past input").await;
-        assert_eq!(execute(&store, &provider, seed).await.0, RunOutcome::Completed);
+        assert_eq!(
+            execute(&store, &provider, seed).await.0,
+            RunOutcome::Completed
+        );
 
         provider.push(response("durable summary", 999_999));
         if rejected {
@@ -212,7 +220,10 @@ async fn unverified_database_usage_never_bypasses_full_projection_estimation() {
         let provider = fake_provider::FakeProvider::default();
         provider.push(response("past answer", 1));
         let seed = prepared(&store, "seed", &"x".repeat(400_000)).await;
-        assert_eq!(execute(&store, &provider, seed).await.0, RunOutcome::Completed);
+        assert_eq!(
+            execute(&store, &provider, seed).await.0,
+            RunOutcome::Completed
+        );
         store
             .start_llm_call(&NewLlmCall {
                 call_id: "unverified-call".into(),
@@ -265,7 +276,10 @@ async fn failed_usage_is_reported_but_does_not_trigger_compaction_after_interrup
     let provider = fake_provider::FakeProvider::default();
     provider.push(response("past answer", 1));
     let seed = prepared(&store, "seed", "past input").await;
-    assert_eq!(execute(&store, &provider, seed).await.0, RunOutcome::Completed);
+    assert_eq!(
+        execute(&store, &provider, seed).await.0,
+        RunOutcome::Completed
+    );
     let failed_usage = Usage {
         input_tokens: Some(999_999),
         context_input_tokens: Some(999_999),
@@ -276,7 +290,9 @@ async fn failed_usage_is_reported_but_does_not_trigger_compaction_after_interrup
             model_call_id: "failed-call".into(),
         }),
         Ok(ModelEvent::Usage(failed_usage)),
-        Err(cursor_server::Error::Provider("503 Service Unavailable".into())),
+        Err(cursor_server::Error::Provider(
+            "503 Service Unavailable".into(),
+        )),
     ]);
     provider.push(response("after interruption", 1));
     let prepared = prepared(&store, "failed-then-interrupted", "current input").await;

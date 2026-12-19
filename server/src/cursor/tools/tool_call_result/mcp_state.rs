@@ -90,9 +90,7 @@ fn failure(code: &str, message: &str) -> (String, bool, pb::get_mcp_tools_agent_
     (
         content.clone(),
         true,
-        pb::get_mcp_tools_agent_result::Result::Error(pb::GetMcpToolsError {
-            error: content,
-        }),
+        pb::get_mcp_tools_agent_result::Result::Error(pb::GetMcpToolsError { error: content }),
     )
 }
 
@@ -104,9 +102,9 @@ struct Query<'a> {
 
 impl<'a> Query<'a> {
     fn parse(arguments: &'a Value) -> Result<Self> {
-        let object = arguments.as_object().ok_or_else(|| {
-            Error::Protocol("GetMcpTools arguments must be a JSON object".into())
-        })?;
+        let object = arguments
+            .as_object()
+            .ok_or_else(|| Error::Protocol("GetMcpTools arguments must be a JSON object".into()))?;
         for key in ["server", "toolName", "pattern"] {
             if object.get(key).is_some_and(|value| {
                 !value.is_string()
@@ -143,7 +141,11 @@ impl<'a> Query<'a> {
     }
 }
 
-fn discover(query: &Query<'_>, context: &ExecContext, success: &pb::McpStateSuccess) -> DiscoveryResult {
+fn discover(
+    query: &Query<'_>,
+    context: &ExecContext,
+    success: &pb::McpStateSuccess,
+) -> DiscoveryResult {
     if let (Some(server), Some(tool)) = (query.server, query.tool) {
         return exact_definition(context, success, server, tool);
     }
@@ -151,7 +153,9 @@ fn discover(query: &Query<'_>, context: &ExecContext, success: &pb::McpStateSucc
         .servers
         .iter()
         .filter(|server| {
-            query.server.is_none_or(|filter| filter == server.server_identifier)
+            query
+                .server
+                .is_none_or(|filter| filter == server.server_identifier)
         })
         .collect::<Vec<_>>();
     servers.sort_by(|left, right| left.server_identifier.cmp(&right.server_identifier));
@@ -186,7 +190,10 @@ fn discover(query: &Query<'_>, context: &ExecContext, success: &pb::McpStateSucc
             .iter()
             .filter(|tool| {
                 server_matches
-                    || query.pattern.as_ref().is_none_or(|pattern| pattern.is_match(&tool.tool_name))
+                    || query
+                        .pattern
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.is_match(&tool.tool_name))
             })
             .collect::<Vec<_>>();
         tools.sort_by(|left, right| left.tool_name.cmp(&right.tool_name));
@@ -265,8 +272,7 @@ fn discovery_identity_matches(
     if tool.name.trim().is_empty()
         || provider.trim().is_empty()
         || route.tool_name != tool.tool_name
-        || !(provider == server.server_identifier
-            || provider == route.provider_identifier)
+        || !(provider == server.server_identifier || provider == route.provider_identifier)
     {
         return false;
     }
@@ -282,9 +288,10 @@ fn discovery_identity_matches(
 }
 
 fn server_available(server: &pb::McpStateServer) -> bool {
-    server.status.as_deref().is_none_or(|status| {
-        matches!(status.to_ascii_lowercase().as_str(), "connected" | "ready")
-    })
+    server
+        .status
+        .as_deref()
+        .is_none_or(|status| matches!(status.to_ascii_lowercase().as_str(), "connected" | "ready"))
 }
 
 fn exact_definition(
@@ -332,7 +339,10 @@ fn exact_definition(
             ))
         };
     }
-    let mut tools = server.tools.iter().filter(|tool| tool.tool_name == tool_name);
+    let mut tools = server
+        .tools
+        .iter()
+        .filter(|tool| tool.tool_name == tool_name);
     let Some(tool) = tools.next() else {
         return Err((
             "tool_not_found",
@@ -503,7 +513,11 @@ mod tests {
         (context, state)
     }
 
-    fn lookup(arguments: Value, context: &ExecContext, state: &pb::McpStateSuccess) -> DiscoveryResult {
+    fn lookup(
+        arguments: Value,
+        context: &ExecContext,
+        state: &pb::McpStateSuccess,
+    ) -> DiscoveryResult {
         discover(&Query::parse(&arguments).unwrap(), context, state)
     }
 
@@ -560,7 +574,12 @@ mod tests {
     #[test]
     fn a_scoped_pattern_matches_tool_names_not_the_server_name() {
         let (context, state) = fixture();
-        let value = lookup(json!({"server": "docs", "pattern": "docs"}), &context, &state).unwrap();
+        let value = lookup(
+            json!({"server": "docs", "pattern": "docs"}),
+            &context,
+            &state,
+        )
+        .unwrap();
         assert_eq!(value["tools"], json!([]));
         assert_eq!(value["totalMatches"], 0);
         let value = lookup(json!({"pattern": "Docs"}), &context, &state).unwrap();
@@ -608,7 +627,10 @@ mod tests {
             limit_tool_result_text("GetMcpTools", &first.result().content)
         );
         let value: Value = serde_json::from_str(&first.result().content).unwrap();
-        assert_eq!(value["tools"][0]["inputSchema"]["required"], json!(["query"]));
+        assert_eq!(
+            value["tools"][0]["inputSchema"]["required"],
+            json!(["query"])
+        );
         assert_eq!(
             value["serverInstructions"],
             json!(["Use the project's docs scope."])
@@ -737,7 +759,13 @@ mod tests {
     #[test]
     fn failed_meta_only_queries_do_not_bind_a_definition() {
         for failure in [
-            "missing", "invalid", "oversized", "instructions", "provider", "wire", "offline",
+            "missing",
+            "invalid",
+            "oversized",
+            "instructions",
+            "provider",
+            "wire",
+            "offline",
         ] {
             let (context, mut state) = meta_fixture();
             let tool = &mut state.servers[0].tools[0];
@@ -794,9 +822,7 @@ mod tests {
 
     #[test]
     fn meta_only_provider_aliases_must_be_unique_and_preauthorized() {
-        for conflict in [
-            "live-name", "live-id", "authorized-alias", "changed-name",
-        ] {
+        for conflict in ["live-name", "live-id", "authorized-alias", "changed-name"] {
             let (mut context, mut state) = meta_fixture();
             match conflict {
                 "live-name" | "live-id" => {
@@ -898,7 +924,10 @@ mod tests {
             });
             if changed {
                 assert_ne!(left.is_ok(), right.is_ok());
-                assert_eq!(left.err().or_else(|| right.err()).unwrap().0, "route_changed");
+                assert_eq!(
+                    left.err().or_else(|| right.err()).unwrap().0,
+                    "route_changed"
+                );
             } else {
                 assert_eq!(left.unwrap(), right.unwrap());
             }
@@ -925,11 +954,8 @@ mod tests {
         let result = pb::McpStateExecResult {
             result: Some(pb::mcp_state_exec_result::Result::Success(state)),
         };
-        let completion = complete(
-            pending(json!({"pattern": ".*"}), context.clone()),
-            &result,
-        )
-        .unwrap();
+        let completion =
+            complete(pending(json!({"pattern": ".*"}), context.clone()), &result).unwrap();
         assert!(!completion.result().is_error);
         let index: Value = serde_json::from_str(&completion.result().content).unwrap();
         let tools = index["tools"].as_array().unwrap();
@@ -950,7 +976,9 @@ mod tests {
             assert!(value.get("tools").is_none());
         }
         assert_eq!(context.mcp_routes.len(), 1);
-        assert!(context.mcp_routes.contains_key(&("docs".into(), "search".into())));
+        assert!(context
+            .mcp_routes
+            .contains_key(&("docs".into(), "search".into())));
     }
 
     #[test]
@@ -967,7 +995,9 @@ mod tests {
         );
         let index = lookup(json!({"server": "docs"}), &context, &state).unwrap();
         assert_eq!(index["tools"][0]["routable"], false);
-        context.mcp_routes.insert(("docs".into(), "search".into()), route);
+        context
+            .mcp_routes
+            .insert(("docs".into(), "search".into()), route);
         state.servers[0].tools[0].provider_identifier = "another-provider".into();
         assert_eq!(
             lookup(arguments, &context, &state).unwrap_err().0,
@@ -1089,14 +1119,19 @@ mod tests {
         let value: Value = serde_json::from_str(&completion.result().content).unwrap();
         assert_eq!(value["error"], "definition_too_large");
         assert!(value.get("tools").is_none());
-        assert!(value["message"].as_str().unwrap().contains("otherwise stop"));
+        assert!(value["message"]
+            .as_str()
+            .unwrap()
+            .contains("otherwise stop"));
         let Some(pb::tool_call::Tool::GetMcpToolsToolCall(tool)) =
             completion.tool_call().tool.as_ref()
         else {
             panic!("expected discovery wire state");
         };
-        let Some(pb::get_mcp_tools_agent_result::Result::Error(error)) =
-            tool.result.as_ref().and_then(|result| result.result.as_ref())
+        let Some(pb::get_mcp_tools_agent_result::Result::Error(error)) = tool
+            .result
+            .as_ref()
+            .and_then(|result| result.result.as_ref())
         else {
             panic!("expected discovery error");
         };

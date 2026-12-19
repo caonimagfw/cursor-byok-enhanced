@@ -285,7 +285,8 @@ mod tests {
                 "description": "Reports [truncated: GetMcpTools output] in log files",
                 "inputSchema": {"type": "object"},
             }],
-        }).to_string();
+        })
+        .to_string();
         assert_eq!(limit_tool_result_text("GetMcpTools", &content), content);
     }
 }

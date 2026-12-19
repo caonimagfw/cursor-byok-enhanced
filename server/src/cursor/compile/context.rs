@@ -440,7 +440,8 @@ fn compact_mcp_index(entries: &McpCatalogEntries<'_>, budget: u64, tier: u8) -> 
         }
     }
     output.push_str("</mcp_meta_tools>");
-    (output.len() <= limit && crate::model::estimate_text_tokens(&output) <= budget).then_some(output)
+    (output.len() <= limit && crate::model::estimate_text_tokens(&output) <= budget)
+        .then_some(output)
 }
 
 fn compile_mcp_instructions(context: &pb::RequestContext) -> String {
@@ -995,7 +996,10 @@ mod tests {
     ) -> BTreeMap<String, (pb::McpToolDefinition, ToolDefinition)> {
         dynamic_mcp(
             &pb::AgentRunRequest::default(),
-            &pb::RequestContext { tools, ..Default::default() },
+            &pb::RequestContext {
+                tools,
+                ..Default::default()
+            },
         )
         .unwrap()
     }
@@ -1015,9 +1019,15 @@ mod tests {
     #[test]
     fn index_budget_uses_final_window_and_unknown_default() {
         for (window, expected) in [
-            (0, 4_000), (1, 0), (19, 0), (20, 1),
-            (79_999, 3_999), (80_000, 4_000), (160_000, 8_000),
-            (244_800, 8_000), (u64::MAX, 8_000),
+            (0, 4_000),
+            (1, 0),
+            (19, 0),
+            (20, 1),
+            (79_999, 3_999),
+            (80_000, 4_000),
+            (160_000, 8_000),
+            (244_800, 8_000),
+            (u64::MAX, 8_000),
         ] {
             assert_eq!(mcp_catalog_budget(window), expected);
         }
@@ -1053,19 +1063,31 @@ mod tests {
         assert!(!services.contains("<tool name="));
         assert!(services.contains("GetMcpTools"));
 
-        context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors[0]
+        context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors[0]
             .server_identifier = "长".repeat(10_000);
         let guidance = compile_mcp_section(&context, compact_mode(4_000));
         assert!(guidance.contains("GetMcpTools"));
         assert!(!guidance.contains("<server"));
         assert!(compile_mcp_section(&context, compact_mode(1)).is_empty());
-        assert_eq!(meta_mcp_routes(&catalog(2_000), &BTreeMap::new()).len(), 2_000);
+        assert_eq!(
+            meta_mcp_routes(&catalog(2_000), &BTreeMap::new()).len(),
+            2_000
+        );
     }
 
     #[test]
     fn exact_index_limits_include_markup_guidance_and_utf8_bytes() {
         let mut context = catalog(1);
-        context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors[0].tools[0]
+        context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors[0]
+            .tools[0]
             .tool_name = "中文<&\"".repeat(30);
         let entries = mcp_catalog_entries(&context);
         let full_index = compact_mcp_index(&entries, 8_000, 0).unwrap();
@@ -1079,11 +1101,21 @@ mod tests {
     #[test]
     fn index_is_stable_across_server_and_tool_order_and_ignores_enabled_flag() {
         let mut context = catalog(313);
-        let mut other = context.mcp_meta_tool_options.as_ref().unwrap().mcp_descriptors[0].clone();
+        let mut other = context
+            .mcp_meta_tool_options
+            .as_ref()
+            .unwrap()
+            .mcp_descriptors[0]
+            .clone();
         other.server_identifier = "aaa<&\"".into();
         other.server_name = "other".into();
         other.tools.truncate(3);
-        context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors.push(other);
+        context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors
+            .push(other);
         let expected = compile_mcp_section(&context, compact_mode(8_000));
         let options = context.mcp_meta_tool_options.as_mut().unwrap();
         options.enabled = false;
@@ -1106,7 +1138,11 @@ mod tests {
     #[test]
     fn required_server_instructions_survive_index_degradation_and_none_mode() {
         let mut context = catalog(1);
-        context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors[0]
+        context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors[0]
             .server_use_instructions = Some("Never modify production data.".into());
         context.mcp_instructions.push(pb::McpInstructions {
             server_identifier: "test-server".into(),
@@ -1125,7 +1161,11 @@ mod tests {
     #[test]
     fn direct_coverage_matches_original_tool_and_unique_provider_alias_not_wire_name() {
         let mut context = catalog(1);
-        context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors[0]
+        context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors[0]
             .server_name = "friendly-provider".into();
         for (name, provider) in [
             ("arbitrary.wire", "friendly-provider"),
@@ -1153,7 +1193,11 @@ mod tests {
     #[test]
     fn multiple_wire_identities_for_one_route_keep_all_direct_tools() {
         let mut context = catalog(1);
-        context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors[0]
+        context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors[0]
             .server_name = "friendly-provider".into();
         let mut tools = vec![
             direct_tool("first.wire", "friendly-provider", "tool_0"),
@@ -1174,7 +1218,11 @@ mod tests {
     #[test]
     fn routes_without_direct_definitions_retain_descriptor_identity() {
         let mut context = catalog(2);
-        context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors[0]
+        context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors[0]
             .server_name = "friendly-provider".into();
         let dynamic = direct_map(vec![direct_tool("actual.wire", "test-server", "tool_0")]);
         let routes = meta_mcp_routes(&context, &dynamic);
@@ -1232,8 +1280,18 @@ mod tests {
     #[test]
     fn duplicate_routes_merge_but_conflicts_are_permanently_excluded() {
         let mut context = catalog(1);
-        let original = context.mcp_meta_tool_options.as_ref().unwrap().mcp_descriptors[0].clone();
-        context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors.push(original.clone());
+        let original = context
+            .mcp_meta_tool_options
+            .as_ref()
+            .unwrap()
+            .mcp_descriptors[0]
+            .clone();
+        context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors
+            .push(original.clone());
         assert_eq!(meta_mcp_routes(&context, &BTreeMap::new()).len(), 1);
         let mut conflict = original.clone();
         conflict.server_name = "different-provider".into();
@@ -1266,7 +1324,12 @@ mod tests {
             Some(r#"{"type":"object","properties":{}}"#.into()),
         ] {
             let mut context = catalog(1);
-            context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors[0].tools[0]
+            context
+                .mcp_meta_tool_options
+                .as_mut()
+                .unwrap()
+                .mcp_descriptors[0]
+                .tools[0]
                 .input_schema_json = schema;
             for mode in [McpCatalogMode::Full, compact_mode(4_000)] {
                 assert!(meta_covered_tools(&context, mode, &dynamic).is_empty());
@@ -1275,14 +1338,23 @@ mod tests {
         let mut context = catalog(1);
         let schema = serde_json::json!({
             "type": "object", "description": "x".repeat(32 * 1024),
-        }).to_string();
-        context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors[0].tools[0]
+        })
+        .to_string();
+        context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors[0]
+            .tools[0]
             .input_schema_json = Some(schema.clone());
         let mut wire = direct_tool("wire", "test-server", "tool_0");
         wire.input_schema_json = Some(schema);
         let dynamic = direct_map(vec![wire]);
         assert!(meta_covered_tools(&context, compact_mode(4_000), &dynamic).is_empty());
-        assert_eq!(meta_covered_tools(&context, McpCatalogMode::Full, &dynamic).len(), 1);
+        assert_eq!(
+            meta_covered_tools(&context, McpCatalogMode::Full, &dynamic).len(),
+            1
+        );
         assert!(meta_covered_tools(&catalog(1), McpCatalogMode::None, &dynamic).is_empty());
     }
 
@@ -1290,12 +1362,24 @@ mod tests {
     fn discovery_size_reserve_includes_description_instructions_and_json_escaping() {
         let mut context = catalog(1);
         let dynamic = direct_map(vec![direct_tool("wire", "test-server", "tool_0")]);
-        assert_eq!(meta_covered_tools(&context, compact_mode(4_000), &dynamic).len(), 1);
-        context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors[0].tools[0]
+        assert_eq!(
+            meta_covered_tools(&context, compact_mode(4_000), &dynamic).len(),
+            1
+        );
+        context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors[0]
+            .tools[0]
             .description = Some("\"\\\n".repeat(10_000));
         assert!(meta_covered_tools(&context, compact_mode(4_000), &dynamic).is_empty());
         context = catalog(1);
-        context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors[0]
+        context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors[0]
             .server_use_instructions = Some("constraint".repeat(4_000));
         assert!(meta_covered_tools(&context, compact_mode(4_000), &dynamic).is_empty());
     }
@@ -1303,12 +1387,16 @@ mod tests {
     #[test]
     fn discovery_result_size_boundary_preserves_eight_kibibytes_of_headroom() {
         let mut context = catalog(1);
-        let mut server = context.mcp_meta_tool_options.as_mut().unwrap().mcp_descriptors
-            .pop().unwrap();
+        let mut server = context
+            .mcp_meta_tool_options
+            .as_mut()
+            .unwrap()
+            .mcp_descriptors
+            .pop()
+            .unwrap();
         let mut tool = server.tools.pop().unwrap();
-        let parameters = serde_json::from_str::<Value>(
-            tool.input_schema_json.as_deref().unwrap(),
-        ).unwrap();
+        let parameters =
+            serde_json::from_str::<Value>(tool.input_schema_json.as_deref().unwrap()).unwrap();
         tool.description = Some(String::new());
         let base = serde_json::to_string_pretty(&serde_json::json!({
             "tools": [{
@@ -1320,7 +1408,9 @@ mod tests {
                 "inputSchema": parameters,
             }],
             "serverInstructions": [],
-        })).unwrap().len();
+        }))
+        .unwrap()
+        .len();
         for size in [24 * 1024 - 1, 24 * 1024, 24 * 1024 + 1] {
             tool.description = Some("x".repeat(size - base));
             assert_eq!(
@@ -1339,13 +1429,19 @@ mod tests {
             instructions: "constraint".repeat(4_000),
         });
         let dynamic = direct_map(vec![direct_tool("wire", "test-server", "tool_0")]);
-        assert_eq!(meta_covered_tools(&context, compact_mode(4_000), &dynamic).len(), 1);
+        assert_eq!(
+            meta_covered_tools(&context, compact_mode(4_000), &dynamic).len(),
+            1
+        );
     }
 
     #[test]
     fn duplicate_definitions_from_both_sources_merge_only_when_completely_equal() {
         let wire = direct_tool("wire", "test-server", "tool_0");
-        let mut context = pb::RequestContext { tools: vec![wire.clone()], ..Default::default() };
+        let mut context = pb::RequestContext {
+            tools: vec![wire.clone()],
+            ..Default::default()
+        };
         let mut request = pb::AgentRunRequest::default();
         request.mcp_tools = Some(Default::default());
         request.mcp_tools.as_mut().unwrap().mcp_tools.push(wire);
@@ -1364,6 +1460,8 @@ mod tests {
             ..Default::default()
         };
         let error = dynamic_mcp(&pb::AgentRunRequest::default(), &context).unwrap_err();
-        assert!(error.to_string().contains("duplicate MCP tool name after normalization"));
+        assert!(error
+            .to_string()
+            .contains("duplicate MCP tool name after normalization"));
     }
 }

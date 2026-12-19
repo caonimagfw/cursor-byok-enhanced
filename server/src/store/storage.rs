@@ -259,9 +259,7 @@ impl Store {
         Ok(deleted > 0)
     }
 
-    async fn delete_evict_ids_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    ) -> Result<u64> {
+    async fn delete_evict_ids_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<u64> {
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _evict_ids")
             .fetch_one(&mut **tx)
             .await?;
@@ -287,9 +285,11 @@ impl Store {
         )
         .execute(&mut **tx)
         .await?;
-        sqlx::query("DELETE FROM runs WHERE conversation_id IN (SELECT conversation_id FROM _evict_ids)")
-            .execute(&mut **tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM runs WHERE conversation_id IN (SELECT conversation_id FROM _evict_ids)",
+        )
+        .execute(&mut **tx)
+        .await?;
         sqlx::query("DELETE FROM checkpoint_messages WHERE conversation_id IN (SELECT conversation_id FROM _evict_ids)")
             .execute(&mut **tx)
             .await?;
@@ -333,16 +333,20 @@ impl Store {
         .bind(limit)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("DELETE FROM llm_call_requests WHERE call_id IN (SELECT call_id FROM _prune_calls)")
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "DELETE FROM llm_call_requests WHERE call_id IN (SELECT call_id FROM _prune_calls)",
+        )
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM llm_call_response_chunks WHERE call_id IN (SELECT call_id FROM _prune_calls)")
             .execute(&mut *tx)
             .await?;
-        let calls = sqlx::query("DELETE FROM llm_calls WHERE call_id IN (SELECT call_id FROM _prune_calls)")
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+        let calls = sqlx::query(
+            "DELETE FROM llm_calls WHERE call_id IN (SELECT call_id FROM _prune_calls)",
+        )
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
         sqlx::query("DROP TABLE _prune_calls")
             .execute(&mut *tx)
             .await?;
@@ -402,9 +406,12 @@ impl Store {
         }
 
         if traces_retention_days > 0 {
-            let cutoff_ms = now_ms().saturating_sub(traces_retention_days.saturating_mul(86_400_000));
+            let cutoff_ms =
+                now_ms().saturating_sub(traces_retention_days.saturating_mul(86_400_000));
             for _ in 0..TRACE_PRUNE_MAX_PASSES {
-                let (calls, traces) = self.prune_traces_before(cutoff_ms, TRACE_PRUNE_BATCH).await?;
+                let (calls, traces) = self
+                    .prune_traces_before(cutoff_ms, TRACE_PRUNE_BATCH)
+                    .await?;
                 evicted_calls += calls;
                 evicted_traces += traces;
                 if calls == 0 && traces == 0 {

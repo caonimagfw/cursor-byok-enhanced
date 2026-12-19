@@ -11,7 +11,7 @@ use crate::{
         protocol::proto::agent::v1 as pb,
         services::blob_sync::BlobSynchronizer,
         services::context_sync::RequestContextSynchronizer,
-        tools::runtime::{ExecContext, McpRoute, SubagentModel},
+        tools::runtime::{ExecContext, SubagentModel},
     },
     model::{
         CanonicalMessage, ContentPart, ConversationId, MessageContent, ModelLatency, ModelSpec,
@@ -234,10 +234,8 @@ pub(crate) async fn prepare(
             });
         }
     }
-    let request_context_text = break_messages::compile_request_context_text(
-        &visible_context,
-        mcp_mode,
-    )?;
+    let request_context_text =
+        break_messages::compile_request_context_text(&visible_context, mcp_mode)?;
     let request_context_override = Some(if compacting {
         String::new()
     } else {
@@ -438,16 +436,16 @@ pub(crate) async fn prepare(
         };
         RunAction::Resume { pending_tool_round }
     };
-    let exec = exec_context(
+    let mut exec = exec_context(
         request,
         &request_context,
-        mcp_routes,
         &conversation_id,
         &model.model_id,
         subagents_disabled,
         &subagent_model_overrides,
         request_headers,
     );
+    exec.mcp_routes = mcp_routes;
     Ok((
         PreparedRun {
             run_id,
@@ -710,7 +708,6 @@ pub(super) fn mode_from_proto(mode: i32) -> Result<Mode> {
 fn exec_context(
     request: &pb::AgentRunRequest,
     request_context: &pb::RequestContext,
-    mcp_routes: HashMap<(String, String), McpRoute>,
     conversation_id: &ConversationId,
     model_id: &str,
     subagents_disabled: bool,
@@ -743,7 +740,7 @@ fn exec_context(
             .map(|env| env.terminals_folder.clone())
             .unwrap_or_default(),
         admin_command_denylist: request_context.admin_command_denylist.clone(),
-        mcp_routes,
+        mcp_routes: HashMap::new(),
         auto_review: crate::cursor::services::auto_review::context_from_request(
             request_context,
             request_headers,
@@ -908,7 +905,6 @@ mod tests {
         exec_context(
             &request(),
             &pb::RequestContext::default(),
-            HashMap::new(),
             &ConversationId::new("conv"),
             &parent.model_id,
             false,

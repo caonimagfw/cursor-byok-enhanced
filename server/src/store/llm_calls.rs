@@ -465,8 +465,13 @@ mod tests {
     #[test]
     fn detailed_logging_expires_after_ttl() {
         let now = 10 * 86_400_000;
-        assert!(!detailed_logging_active("false", now, now, DEFAULT_DETAILED_LOGGING_TTL_MS).unwrap());
-        assert!(detailed_logging_active("true", now - 1_000, now, DEFAULT_DETAILED_LOGGING_TTL_MS).unwrap());
+        assert!(
+            !detailed_logging_active("false", now, now, DEFAULT_DETAILED_LOGGING_TTL_MS).unwrap()
+        );
+        assert!(
+            detailed_logging_active("true", now - 1_000, now, DEFAULT_DETAILED_LOGGING_TTL_MS)
+                .unwrap()
+        );
         assert!(!detailed_logging_active(
             "true",
             now - DEFAULT_DETAILED_LOGGING_TTL_MS,
@@ -508,6 +513,10 @@ mod tests {
             .unwrap();
         let summary = store.llm_call("summary-only").await.unwrap().unwrap();
         assert_eq!(summary.request_bytes, Some(expected_bytes));
-        assert!(store.llm_call_request("summary-only").await.unwrap().is_none());
+        assert!(store
+            .llm_call_request("summary-only")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

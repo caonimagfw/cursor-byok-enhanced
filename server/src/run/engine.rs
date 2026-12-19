@@ -210,14 +210,14 @@ impl RunEngine {
             let compaction_estimate = (prepared.action != RunAction::Compact
                 && !compacted_since_model_success
                 && super::compaction::has_compactable_history(prepared, &messages))
-                .then(|| {
-                    super::compaction::compaction_estimate(
-                        prepared,
-                        &history,
-                        context_usage_anchor.as_ref(),
-                    )
-                })
-                .flatten();
+            .then(|| {
+                super::compaction::compaction_estimate(
+                    prepared,
+                    &history,
+                    context_usage_anchor.as_ref(),
+                )
+            })
+            .flatten();
             if let Some(estimated_tokens) = compaction_estimate {
                 if emit(
                     client,

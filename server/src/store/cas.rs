@@ -73,12 +73,12 @@ impl Store {
              ON CONFLICT(blob_id) DO UPDATE SET last_used_at_ms = excluded.last_used_at_ms
              WHERE blobs.last_used_at_ms < excluded.last_used_at_ms - 10000",
         )
-            .bind(blob_id.as_bytes().as_slice())
-            .bind(data)
-            .bind(now)
-            .bind(now)
-            .execute(&mut **tx)
-            .await?;
+        .bind(blob_id.as_bytes().as_slice())
+        .bind(data)
+        .bind(now)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
         for edge in edges {
             sqlx::query(
                 "INSERT OR IGNORE INTO blob_edges(parent_blob_id, child_blob_id, field_name) VALUES (?, ?, ?)",
@@ -279,10 +279,11 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
-        let deleted = sqlx::query("DELETE FROM blobs WHERE blob_id IN (SELECT blob_id FROM _gc_doomed)")
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+        let deleted =
+            sqlx::query("DELETE FROM blobs WHERE blob_id IN (SELECT blob_id FROM _gc_doomed)")
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
         sqlx::query("DROP TABLE _gc_doomed")
             .execute(&mut *tx)
             .await?;

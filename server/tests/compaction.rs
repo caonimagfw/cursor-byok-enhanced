@@ -14,8 +14,8 @@ use cursor_server::{
     },
     model::{
         CanonicalMessage, ContentPart, ConversationId, MessageContent, ModelConfigInput, ModelSpec,
-        ModelType, Origin, PreparedRun, ProjectedContent, PromptSpec, Role, RunAction, RunId, RunKind,
-        Usage, OPENAI_CHAT_ENDPOINT,
+        ModelType, Origin, PreparedRun, ProjectedContent, PromptSpec, Role, RunAction, RunId,
+        RunKind, Usage, OPENAI_CHAT_ENDPOINT,
     },
     provider::{FinishReason, ModelEvent},
     run::{CommitCause, RunEngine, RunEvent, RunOutcome},
@@ -670,7 +670,10 @@ async fn reused_current_input_and_attachment_survive_retry_and_automatic_compact
     let (_directory, store) = fixtures::temp_store().await;
     let conversation_id = ConversationId::new("reused-input-conversation");
     let history_checkpoint = store
-        .import_checkpoint(&conversation_id, &[fixtures::user("past-input", "past input")])
+        .import_checkpoint(
+            &conversation_id,
+            &[fixtures::user("past-input", "past input")],
+        )
         .await
         .unwrap();
     let current_input = CanonicalMessage::parts(
@@ -734,7 +737,9 @@ async fn reused_current_input_and_attachment_survive_retry_and_automatic_compact
     prepared.base_checkpoint_id = retry_checkpoint;
 
     let provider = fake_provider::FakeProvider::default();
-    provider.push_error(cursor_server::Error::Provider("context_length_exceeded".into()));
+    provider.push_error(cursor_server::Error::Provider(
+        "context_length_exceeded".into(),
+    ));
     provider.push(text_response("durable history summary", 100, 10));
     provider.push(text_response("answer after retry", 100, 10));
     let (port, mut session, handle) = cursor_server::run::channel(prepared.run_id.clone(), 32);
