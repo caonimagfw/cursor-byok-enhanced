@@ -1,6 +1,6 @@
 # 引擎增强清单
 
-本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.41**，对应插件 `0.2.93`（桌面端 1.0.6）。
+本清单记录 `cursor-byok-enhanced` 相对归档基准（`leookun/cursor-byok` `v1.0.1`，归档 HEAD `31e9f5c`）的全部行为改动。当前增强引擎版本 **0.2.44**。
 
 - 来源：本仓库相对归档 HEAD 的增强提交；这些改动最初随插件联调完成，现在由本仓库直接维护与发布；
 - 落点：本仓库的前三个功能提交（引擎增强、Linux 适配、锁文件补全）与一次 rustfmt 提交；
@@ -323,7 +323,16 @@ is_background =
 - 持久化的消息不被改写；自动压缩仍由 `compaction::partition()` 保留最新一条上下文，压缩后检查点为 `[最新上下文, 摘要]`；
 - `RunEngine` 在普通投影、压缩替换与预算校验三处统一使用该投影。
 
-**现象 → 机制**：经 Magpie 转 Anthropic 时，同一对话相邻调用偶尔出现 `cache_read≈0` 且整段 `cache_write`（会话正处在 5 分钟缓存窗口内、工具列表基本不变）。原因是旧实现每轮只保留最新一条上下文并覆盖其文本，删掉历史里的旧副本会让后续所有消息位置前移，整段前缀失效。改为 append-only 后，唯一会改变前缀的是上下文追加本身（尾部新增）与 MCP 直调工具列表变化。
+**现象 → 机制**：经 Magpie 转 Anthropic 时，同一对话相邻调用偶尔出现 `cache_read≈0` 且整段 `cache_write`（会话正处在 5 分钟缓存窗口内、工具列表基本不变）。原因是旧实现每轮只保留最新一条上下文并覆盖其文本，删掉历史里的旧副本会让后续消息位置前移，整段前缀失效。改为 append-only 后，唯一会改变前缀的是上下文追加本身（尾部新增）与 MCP 直调工具列表变化。
+
+### 5.3 用量合理性兜底与旧上下文副本上限（0.2.44）
+
+**现象**：`claude-fable-5-2` 在 `86-claude-5-5` 上首轮 77KB 请求返回 `input_tokens=164,349`、`cache_read=131,182`、`cache_write=21,307`（同一 Provider 的 `claude-opus-5-5` 比例正常）。桥接把上游上报值原样传给 Cursor 上下文进度条与 `ContextUsageAnchor`，几轮内进度条跳至 80% 以上；同时 append-only 投影让每次变化的 `request-context:*` 全部留在历史里（实测某会话 11 份共 434KB），在较小窗口上占用大量上下文。
+
+**机制**：
+
+- `provider::sanitize_usage()`：当 `Usage.context_input_tokens` 超过 `serde_json::to_vec(ModelRequest)` 的字节长度（token 至少编码一个字节）时，用 `estimate_context_tokens(&request.prompt, &request.history)` 作为 `input_tokens` 与 `context_input_tokens`，清空 `cache_read_tokens` / `cache_write_tokens`，重算 `total_tokens`，并以 `warning` 记录上报值与本地估算值。`ProviderRouter::stream` 在 `recorder.event()` 之前调用它，使 `llm_calls`、控制台缓存命中率统计、`ContextUsageAnchor` 与 Cursor 上下文进度条一致；正常用量不变。
+- `compaction::stale_request_context_over_budget()`：除最新一条外的 `request-context:*` 消息 token 总和超过 `context_window / 5`（窗口未知或为 0 时为 `40,000`）时，`RunEngine` 触发既有自动压缩，`partition()` 只保留最新上下文，其余历史压缩为摘要；阈值以下普通轮次仍为 append-only，前缀缓存不受影响。仅由旧副本阈值触发压缩时，`UsageSnapshot` 上报完整本地估算值。
 
 ---
 

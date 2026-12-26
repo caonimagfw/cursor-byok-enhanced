@@ -16,7 +16,10 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    model::{ContentPart, ModelInvocation, ModelRequest, ProjectedContent, ProjectedMessage},
+    model::{
+        estimate_context_tokens, ContentPart, ModelInvocation, ModelRequest, ProjectedContent,
+        ProjectedMessage, Usage,
+    },
     Result,
 };
 
@@ -150,6 +153,46 @@ fn apply_openai_prompt_cache_key(body: &mut serde_json::Value, model_id: &str) -
             serde_json::Value::String("cursor-byok".into()),
         );
     Ok(())
+}
+
+/// Replaces provider usage that exceeds the request's own byte length.
+///
+/// A token encodes at least one byte, so a token count above the serialized
+/// request size is physically impossible. Upstream gateways have reported
+/// cache-read counts far beyond the prompt; relaying them inflates the context
+/// gauge and triggers false automatic compaction, so fall back to a local
+/// estimate while keeping the reported numbers in the warning log.
+pub(crate) fn sanitize_usage(request: &ModelRequest, usage: Usage) -> Usage {
+    let Some(reported_context) = usage.context_input_tokens else {
+        return usage;
+    };
+    let Ok(serialized) = serde_json::to_vec(request) else {
+        return usage;
+    };
+    let request_bytes = serialized.len() as u64;
+    if reported_context <= request_bytes {
+        return usage;
+    }
+    let estimate = estimate_context_tokens(&request.prompt, &request.history);
+    tracing::warn!(
+        reported_input_tokens = ?usage.input_tokens,
+        reported_context_tokens = reported_context,
+        reported_cache_read_tokens = ?usage.cache_read_tokens,
+        reported_cache_write_tokens = ?usage.cache_write_tokens,
+        request_bytes,
+        estimated_tokens = estimate,
+        "ignoring implausible provider usage"
+    );
+    let output_tokens = usage.output_tokens;
+    Usage {
+        input_tokens: Some(estimate),
+        context_input_tokens: Some(estimate),
+        output_tokens,
+        total_tokens: Some(estimate.saturating_add(output_tokens.unwrap_or_default())),
+        cache_read_tokens: None,
+        cache_write_tokens: None,
+        reasoning_tokens: usage.reasoning_tokens,
+    }
 }
 
 /// Digests of the parts a provider prompt cache keys on. Comparing them across
@@ -311,5 +354,50 @@ mod tests {
         assert_eq!(moved_tools.instructions, first.instructions);
         assert_ne!(moved_tools.tools, first.tools);
         assert_eq!(moved_tools.request_context, first.request_context);
+    }
+
+    #[test]
+    fn plausible_provider_usage_is_kept_unchanged() {
+        let request = fingerprint_request("catalogue");
+        let usage = Usage {
+            input_tokens: Some(10),
+            context_input_tokens: Some(20),
+            output_tokens: Some(5),
+            total_tokens: Some(25),
+            cache_read_tokens: Some(6),
+            cache_write_tokens: Some(4),
+            reasoning_tokens: None,
+        };
+        assert_eq!(sanitize_usage(&request, usage), usage);
+    }
+
+    #[test]
+    fn implausible_fable_usage_is_replaced_with_local_estimate() {
+        let request = fingerprint_request(&"x".repeat(70_000));
+        let serialized_bytes = serde_json::to_vec(&request).unwrap().len() as u64;
+        let estimated = estimate_context_tokens(&request.prompt, &request.history);
+        let reported = Usage {
+            input_tokens: Some(164_349),
+            context_input_tokens: Some(164_349),
+            output_tokens: Some(97),
+            total_tokens: Some(164_446),
+            cache_read_tokens: Some(131_182),
+            cache_write_tokens: Some(21_307),
+            reasoning_tokens: None,
+        };
+        assert!(
+            164_349 > serialized_bytes,
+            "request must fit below the reported count"
+        );
+
+        let sanitized = sanitize_usage(&request, reported);
+
+        assert_eq!(sanitized.input_tokens, Some(estimated));
+        assert_eq!(sanitized.context_input_tokens, Some(estimated));
+        assert!(estimated < 164_349);
+        assert_eq!(sanitized.cache_read_tokens, None);
+        assert_eq!(sanitized.cache_write_tokens, None);
+        assert_eq!(sanitized.output_tokens, Some(97));
+        assert_eq!(sanitized.total_tokens, Some(estimated + 97));
     }
 }

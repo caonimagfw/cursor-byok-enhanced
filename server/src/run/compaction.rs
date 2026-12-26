@@ -159,6 +159,38 @@ fn is_turn_boundary(message: &ProjectedMessage) -> bool {
     message.role == Role::User && matches!(message.content, ProjectedContent::Parts(_))
 }
 
+pub(super) const STALE_REQUEST_CONTEXT_DIVISOR: u64 = 5;
+pub(super) const STALE_REQUEST_CONTEXT_FALLBACK_TOKENS: u64 = 40_000;
+
+/// Whether stale request-context copies alone justify a compaction reset.
+///
+/// Append-only history keeps every changed context copy so earlier turns stay
+/// an exact prefix; copies older than the newest are waste, and once they
+/// exceed a share of the window one compaction reset trims them.
+pub(super) fn stale_request_context_over_budget(
+    prepared: &PreparedRun,
+    messages: &[ProjectedMessage],
+) -> bool {
+    let Some(latest) = messages
+        .iter()
+        .rposition(|message| message.message_id.starts_with("request-context:"))
+    else {
+        return false;
+    };
+    let stale_tokens = messages[..latest]
+        .iter()
+        .filter(|message| message.message_id.starts_with("request-context:"))
+        .map(|message| estimate_projected_messages_tokens(std::slice::from_ref(message)))
+        .sum::<u64>();
+    let limit = prepared
+        .model
+        .context_window_tokens
+        .filter(|window| *window > 0)
+        .map(|window| window / STALE_REQUEST_CONTEXT_DIVISOR)
+        .unwrap_or(STALE_REQUEST_CONTEXT_FALLBACK_TOKENS);
+    stale_tokens > limit
+}
+
 pub(super) fn estimated_tokens(
     prepared: &PreparedRun,
     projected_messages: &[ProjectedMessage],
@@ -620,6 +652,72 @@ mod tests {
                 estimate_context_tokens(&changed.prompt, &messages)
             );
         }
+    }
+
+    #[test]
+    fn stale_request_context_copies_stay_bounded_by_a_share_of_the_window() {
+        let copy = || user("request-context:copy", &"x".repeat(45_000));
+        let prepared = prepared(100_000);
+        let below = vec![
+            copy(),
+            user("u1", "hello"),
+            user("request-context:copy-2", &"x".repeat(45_000)),
+            user("u2", "again"),
+        ];
+        assert!(!stale_request_context_over_budget(&prepared, &below));
+        let mut above = below.clone();
+        above.extend([
+            user("request-context:copy-3", &"x".repeat(45_000)),
+            user("u3", "now"),
+        ]);
+        assert!(stale_request_context_over_budget(&prepared, &above));
+
+        let mut unknown_window = prepared.clone();
+        unknown_window.model.context_window_tokens = None;
+        assert!(!stale_request_context_over_budget(&unknown_window, &above));
+        let mut more = above.clone();
+        more.extend([
+            user("request-context:copy-4", &"x".repeat(45_000)),
+            user("u4", "later"),
+            user("request-context:copy-5", &"x".repeat(45_000)),
+            user("u5", "last"),
+        ]);
+        assert!(stale_request_context_over_budget(&unknown_window, &more));
+    }
+
+    #[test]
+    fn sanitized_usage_from_a_small_request_does_not_trigger_compaction() {
+        let prepared = prepared(150_000);
+        let messages = vec![CanonicalMessage::text(
+            "user",
+            Role::User,
+            Origin::Runtime,
+            "hello",
+        )];
+        let projected = project_messages(&messages).unwrap();
+        let request = crate::model::ModelRequest {
+            prompt: prepared.prompt.clone(),
+            model: prepared.model.clone(),
+            history: projected.clone(),
+        };
+        let reported = Usage {
+            input_tokens: Some(164_349),
+            context_input_tokens: Some(164_349),
+            cache_read_tokens: Some(131_182),
+            cache_write_tokens: Some(21_307),
+            ..Default::default()
+        };
+        let raw_anchor = anchor(&prepared, &projected, 164_349);
+        assert!(should_compact(&prepared, &projected, Some(&raw_anchor)));
+
+        let sanitized = crate::provider::sanitize_usage(&request, reported);
+        let sanitized_anchor =
+            ContextUsageAnchor::from_usage(&prepared, &projected, sanitized).unwrap();
+        assert!(!should_compact(
+            &prepared,
+            &projected,
+            Some(&sanitized_anchor)
+        ));
     }
 
     #[test]

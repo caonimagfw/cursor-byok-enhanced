@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.43`，发布标签 `engine-0.2.43`（含 append-only 请求上下文投影、前缀指纹诊断、`<user_info>` 去日期；工具链固定 1.100.1 修复 Windows 启动崩溃）
+- 当前引擎版本：`0.2.44`，发布标签 `engine-0.2.44`（含用量合理性兜底与 append-only 请求上下文旧副本上限；上一版 0.2.43 固定工具链 1.100.1 并发布 append-only 投影、前缀指纹诊断）
 
 ## 二、独立使用与发布
 
@@ -91,6 +91,7 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
+| `0.2.44` | —（待插件同步） | provider 异常用量清洗（超过请求字节长度的 usage 改用本地估算，清洗在记录与转发之前）；append-only 请求上下文旧副本超过窗口 1/5 时触发一次自动压缩重置 |
 | `0.2.43` | —（待插件同步） | 重新发布 0.2.42 内容，Rust 工具链固定 `1.100.1`（1.102.0 的 Windows 构建启动即 0xC0000005）；请求上下文投影 append-only、前缀指纹诊断、`<user_info>` 去日期 |
 | `0.2.42` | — | 请求上下文投影改为 append-only（`Keep`/`Clear`，仅显式压缩清除），不再删旧副本或覆盖上下文文本；provider 每次调用记录 instructions / tools / request-context 前缀指纹；`<user_info>` 移除重复日期；Windows 构建损坏，已由 0.2.43 取代 |
 | `0.2.41` | `0.2.93` | 根运行与子代理统一 MCP 目录 Compact 阈值与按需发现去重（已覆盖的 MCP 工具不重复进入 `tools[]`）；新增 `0010` 索引、非详细日志流式计字节、详细日志 7 天自动到期、分批 blob GC（`--gc-blobs`）与轻量模式 `memoryLimitMB` 有界缓存 |

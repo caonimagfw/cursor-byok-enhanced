@@ -256,6 +256,56 @@ async fn unverified_database_usage_never_bypasses_full_projection_estimation() {
 }
 
 #[tokio::test]
+async fn stale_request_context_copies_trigger_one_compaction_reset() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let provider = fake_provider::FakeProvider::default();
+    let body = "x".repeat(45_000);
+    let context = |name: &str| {
+        CanonicalMessage::text(
+            format!("request-context:{name}"),
+            Role::User,
+            Origin::Prompt,
+            body.clone(),
+        )
+    };
+
+    provider.push(response("first answer", 1));
+    let mut first = prepared(&store, "first", "hello").await;
+    first.initial_messages.insert(0, context("rc1"));
+    assert_eq!(
+        execute(&store, &provider, first).await,
+        (RunOutcome::Completed, 0)
+    );
+
+    provider.push(response("second answer", 1));
+    let mut second = prepared(&store, "second", "again").await;
+    second.initial_messages.insert(0, context("rc2"));
+    assert_eq!(
+        execute(&store, &provider, second).await,
+        (RunOutcome::Completed, 0)
+    );
+
+    provider.push(response("durable summary", 1));
+    provider.push(response("third answer", 1));
+    let mut third = prepared(&store, "third", "now").await;
+    third.initial_messages.insert(0, context("rc3"));
+    let (outcome, compactions) = execute(&store, &provider, third).await;
+    assert_eq!(outcome, RunOutcome::Completed);
+    assert_eq!(compactions, 1);
+
+    let requests = provider.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[2].prompt.tools.is_empty(), "compaction call");
+    let retained = requests[3]
+        .history
+        .iter()
+        .filter(|message| message.message_id.starts_with("request-context:"))
+        .map(|message| message.message_id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(retained, vec!["request-context:rc3"]);
+}
+
+#[tokio::test]
 async fn failed_usage_is_reported_but_does_not_trigger_compaction_after_interruption() {
     let (_directory, store) = fixtures::temp_store().await;
     let provider = fake_provider::FakeProvider::default();

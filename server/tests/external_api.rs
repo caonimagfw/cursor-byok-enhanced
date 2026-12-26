@@ -654,20 +654,21 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
             Duration::from_secs(10),
         )),
     );
+    let prompt = "hello ".repeat(400);
     for (path, request) in [
         (
             "/byok/v1/chat/completions",
-            json!({"messages":[{"role":"user","content":"hello"}],
+            json!({"messages":[{"role":"user","content":prompt.as_str()}],
                 "tools":[{"type":"function","function":{"name":"lookup","description":"Look up a value","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}]}),
         ),
         (
             "/byok/v1/responses",
-            json!({"input":"hello",
+            json!({"input":prompt.as_str(),
             "tools":[{"type":"function","name":"lookup","description":"Look up a value","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}),
         ),
         (
             "/byok/v1/messages",
-            json!({"max_tokens":100,"messages":[{"role":"user","content":"hello"}],
+            json!({"max_tokens":100,"messages":[{"role":"user","content":prompt.as_str()}],
                 "tools":[{"name":"lookup","description":"Look up a value","input_schema":{"type":"object","properties":{"q":{"type":"string"}}}}]}),
         ),
     ] {

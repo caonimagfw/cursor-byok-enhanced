@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.44 — 2026-12-26
+
+- **修复（上游异常用量导致上下文瞬间占满）**：部分上游网关返回的缓存读用量可超过请求本身的 token 上限（实测 `claude-fable-5-2` 首轮 77KB 请求返回 `input_tokens=164,349`、`cache_read=131,182`、`cache_write=21,307`）。新增 `provider::sanitize_usage()`：当 `Usage.context_input_tokens` 超过序列化请求的字节长度（token 数不可能大于字节数）时，改用 `estimate_context_tokens()` 的本地估算值，清空缓存字段并按估算值重算 `total_tokens`，同时以 `warning` 记录上报值与本地估算值。清洗在 `ProviderRouter::stream` 调用 `recorder.event()` 之前执行，使 `llm_calls` 记录、控制台缓存命中率统计、`ContextUsageAnchor` 与 Cursor 上下文进度条保持一致；正常用量原样透传。
+- **修复（append-only 请求上下文旧副本长期累积）**：新增 `compaction::stale_request_context_over_budget()`，当除最新一条外的 `request-context:*` 旧副本总 token 数超过模型窗口的 1/5（窗口未知时为 40,000 tokens）时，在 `RunEngine` 中触发既有自动压缩：`partition()` 只保留最新上下文并压缩其余历史，阈值以下普通轮次仍严格 append-only、稳定前缀不受影响。仅由旧副本阈值触发时，`UsageSnapshot` 上报完整本地估算值而非旧副本小计。
+- **测试**：`provider` 新增用量清洗单测（正常用量不变、fable 实测数字被本地估算替代）；`run::compaction` 新增旧副本阈值与清洗后小请求不触发压缩单测；`context_budget` 新增旧副本跨阈值触发一次自动压缩并只保留最新上下文的集成测试；`external_api` 缓存用量测试改用与 token 数匹配的请求体。
+- 版本号升至 0.2.44。
+
 ## 0.2.43 — 2026-12-26
 
 - **修复（Windows 引擎启动即崩溃，0xC0000005）**：`engine-0.2.42` 由未固定的 `dtolnay/rust-toolchain@stable` 构建，构建时 stable 已切到 1.102.0（rustc `4fe83d83`），其 mingw 交叉编译产物在 Windows 上执行 `--version` 即以访问冲突退出（PowerShell 退出码 -1073741819），插件 `verifyEngine` 因此报 `cursor-magpie-bridge-0.2.42-win32-x64.exe failed:`。`engine-0.2.41` 由 1.100.1（rustc `20ddd017`）构建，工作正常。

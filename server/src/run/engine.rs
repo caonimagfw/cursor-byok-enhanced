@@ -207,18 +207,29 @@ impl RunEngine {
                 super::history::user_terminated(history, CONTINUE_MESSAGE_ID, CONTINUE_INSTRUCTION)
             };
             let transient_tail = history.len() > persisted_messages;
-            let compaction_estimate = (prepared.action != RunAction::Compact
+            let compaction_due = prepared.action != RunAction::Compact
                 && !compacted_since_model_success
-                && super::compaction::has_compactable_history(prepared, &messages))
-            .then(|| {
-                super::compaction::compaction_estimate(
-                    prepared,
-                    &history,
-                    context_usage_anchor.as_ref(),
-                )
-            })
-            .flatten();
-            if let Some(estimated_tokens) = compaction_estimate {
+                && super::compaction::has_compactable_history(prepared, &messages);
+            let compaction_estimate = compaction_due
+                .then(|| {
+                    super::compaction::compaction_estimate(
+                        prepared,
+                        &history,
+                        context_usage_anchor.as_ref(),
+                    )
+                })
+                .flatten();
+            let stale_context_over_budget = compaction_estimate.is_none()
+                && compaction_due
+                && super::compaction::stale_request_context_over_budget(prepared, &history);
+            if compaction_estimate.is_some() || stale_context_over_budget {
+                let estimated_tokens = compaction_estimate.unwrap_or_else(|| {
+                    super::compaction::estimated_tokens(
+                        prepared,
+                        &history,
+                        context_usage_anchor.as_ref(),
+                    )
+                });
                 if emit(
                     client,
                     RunEvent::UsageSnapshot(context_usage_snapshot(estimated_tokens)),

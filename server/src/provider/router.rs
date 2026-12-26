@@ -153,6 +153,12 @@ impl Provider for ProviderRouter {
                 event_count += 1;
                 match event {
                     Ok(event) => {
+                        let event = match event {
+                            super::ModelEvent::Usage(usage) => super::ModelEvent::Usage(
+                                super::sanitize_usage(&invocation.request, usage),
+                            ),
+                            other => other,
+                        };
                         if gap_ms > 5000 {
                             tracing::debug!(
                                 gap_ms,
