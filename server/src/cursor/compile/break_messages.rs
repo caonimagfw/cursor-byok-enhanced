@@ -230,18 +230,8 @@ async fn compile_with_timestamp(
 pub(super) fn compile_request_context_text(
     request_context: &pb::RequestContext,
     mcp_mode: context::McpCatalogMode,
-) -> Result<String> {
-    let time = Time::now(
-        request_context
-            .env
-            .as_ref()
-            .map(|env| env.time_zone.as_str()),
-    )?;
-    Ok(context::compile_context(
-        request_context,
-        &time.today,
-        mcp_mode,
-    ))
+) -> String {
+    context::compile_context(request_context, mcp_mode)
 }
 
 pub(super) fn compile_request_context(
@@ -374,7 +364,6 @@ fn open_files(user: &pb::UserMessage) -> String {
 
 struct Time {
     timestamp: String,
-    today: String,
 }
 
 impl Time {
@@ -398,7 +387,6 @@ impl Time {
         };
         Ok(Self {
             timestamp: format!("{} ({utc})", now.format("%A, %b %-d, %Y, %-I:%M %p")),
-            today: now.format("%A %b %-d,\n%Y").to_string(),
         })
     }
 }

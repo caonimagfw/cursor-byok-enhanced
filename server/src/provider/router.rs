@@ -57,6 +57,16 @@ impl Provider for ProviderRouter {
         let stream_idle_timeout = self.stream_idle_timeout;
         Box::pin(try_stream! {
             let selected = invocation.request.model.model_id.clone();
+            let prefix = super::prefix_fingerprint(&invocation.request)?;
+            tracing::info!(
+                call_id = %invocation.call_id,
+                conversation_id = %invocation.conversation_id,
+                provider_call_index = invocation.provider_call_index,
+                instructions = %prefix.instructions,
+                tools = %prefix.tools,
+                request_context = %prefix.request_context,
+                "provider prefix fingerprint"
+            );
             // 两条分支只负责装配 Recorder 与 Provider 流;
             // 事件消费(空闲超时看门狗、记录、错误规范化)对两者完全一致。
             let (recorder, _cancel_on_drop, mut stream): (CallRecorder, CancelOnDrop, ProviderStream) =

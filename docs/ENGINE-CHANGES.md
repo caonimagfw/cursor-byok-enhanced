@@ -314,14 +314,16 @@ is_background =
 - `meta_covered_tools()` 按 (wire name, provider_identifier, tool_name) 完整身份判定 `<mcp_meta_tools>` 已覆盖的直调工具（Compact 一律覆盖，Full 仅在描述符带 schema 时覆盖），`run.rs` 在模式含 `CallMcpTool` 与 `GetMcpTools` 时将其从 `tools[]` 移除，路由映射 `dynamic` 保持完整；
 - 客户端不一定会设置 `enabled` 标志，阈值判断不依赖它。
 
-### 5.2 投影只保留最新请求上下文
+### 5.2 投影保持请求上下文 append-only
 
-`model/projection.rs` 的 `project_request_context_once()`：
+`model/projection.rs` 的 `project_request_context()` 按 `RequestContextProjection` 投影，模式由 `PreparedRun::request_context_projection()` 从 `RunAction` 推出（只有显式 `RunAction::Compact` 为 `Clear`）：
 
-- 模型输入中只保留**最新一条** `request-context:*` 消息；
-- 可选的 `request_context_override` 只替换模型面对的那一份文本（紧凑目录），用于预算与压缩校验；
-- 持久化的消息不被改写，旧目录不会反复进入后续回合；
+- `Keep`（普通轮次与自动压缩）：已存的 `request-context:*` 消息全部原样保留，不删旧副本、不覆盖文本；上下文变化时由 `compile/run.rs` 追加一条新的 `request-context:*` 到当轮 runtime 消息之前，因此相邻请求的历史前缀逐字节不变；
+- `Clear`（仅用户显式压缩 `/summarize`）：该次压缩请求剔除所有生成的 `request-context:*`，作为显式的前缀重置；
+- 持久化的消息不被改写；自动压缩仍由 `compaction::partition()` 保留最新一条上下文，压缩后检查点为 `[最新上下文, 摘要]`；
 - `RunEngine` 在普通投影、压缩替换与预算校验三处统一使用该投影。
+
+**现象 → 机制**：经 Magpie 转 Anthropic 时，同一对话相邻调用偶尔出现 `cache_read≈0` 且整段 `cache_write`（会话正处在 5 分钟缓存窗口内、工具列表基本不变）。原因是旧实现每轮只保留最新一条上下文并覆盖其文本，删掉历史里的旧副本会让后续所有消息位置前移，整段前缀失效。改为 append-only 后，唯一会改变前缀的是上下文追加本身（尾部新增）与 MCP 直调工具列表变化。
 
 ---
 
@@ -406,12 +408,12 @@ is_background =
 | `bin/cursor-magpie-bridge` | 目录校验、顺序保留与选中模型默认哈希、重复/远程拒绝、原子替换保留旧目录、内存库 schema |
 | `services/analytics` | djb2 与 6 个 gate 的哈希值、`nal_websocket_client` 双键关闭 |
 | `services/model_catalog` | `LocalCatalogOnly` 不轮询上游、显示配置 wire 字段、合并降级 |
-| `compile/context` | 紧凑渲染省略 schema、阈值边界、367 工具场景 |
+| `compile/context` | 紧凑渲染省略 schema、阈值边界、367 工具场景、`<user_info>` 不带日期 |
 | `compile/insert_messages` | 子代理 id 恢复、缺失拒绝、只有 TaskFinished 占用去重 |
 | `conversation` | 完成通知重试不产生第二次模型请求、活跃流合并、重复完成结束自己的流 |
 | `tools/.../render` | 同步 / 模型意图 / 客户端 background_reason 三种组合 |
-| `model/projection`、`run/compaction` | 只保留最新 request-context、紧凑投影满足预算 |
-| `checkpoint`、`tests/interrupt` | 完成状态回写、`request_context_override` 字段兼容、system root 字符串编码与旧数组解码 |
+| `model/projection`、`run/compaction` | append-only 上下文投影（Keep/Clear）、压缩分区保留最新上下文 |
+| `checkpoint`、`tests/interrupt` | 完成状态回写、system root 字符串编码与旧数组解码 |
 | `services/auto_review`、`tools`、`tests/auto_review` | 分类器配置/目标/上下文/结果映射、工具编码与派发、官方转发、本地端点、无内联上下文加载 |
 | `store::settings`、`model::configuration` | 审核设置持久化/校验、空备注回退显示名称 |
 

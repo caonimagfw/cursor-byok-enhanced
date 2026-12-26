@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 
 use cursor_server::{
     cursor::prompting::{Mode, PromptAssets, PromptCompiler},
-    model::{project_messages, ProjectedContent},
+    model::{
+        project_messages, project_request_context, ProjectedContent, RequestContextProjection,
+    },
     model::{
         CanonicalMessage, MessageContent, ModelSpec, Origin, Role, ToolCallContent, ToolDefinition,
         ToolResultContent,
@@ -22,6 +24,83 @@ fn projecting_an_append_only_context_preserves_the_complete_prefix() {
     let projected_first = project_messages(&first).unwrap();
     let projected_second = project_messages(&second).unwrap();
     assert_eq!(projected_first, projected_second[..projected_first.len()]);
+}
+
+fn generated_request_context(id: &str, text: &str) -> CanonicalMessage {
+    CanonicalMessage::text(id, Role::User, Origin::Prompt, text)
+}
+
+#[test]
+fn unchanged_request_context_keeps_the_previous_projection_as_an_exact_prefix() {
+    let first = vec![
+        generated_request_context("request-context:a", "catalogue A"),
+        fixtures::user("u1", "one"),
+    ];
+    let mut second = first.clone();
+    second.push(fixtures::user("u2", "two"));
+
+    let projected_first = project_request_context(&first, RequestContextProjection::Keep);
+    let projected_second = project_request_context(&second, RequestContextProjection::Keep);
+
+    assert_eq!(projected_first, projected_second[..projected_first.len()]);
+    assert_eq!(
+        projected_second
+            .iter()
+            .filter(|message| message.message_id.starts_with("request-context:"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn changed_request_context_is_appended_before_the_new_turn_without_rewriting_history() {
+    let history = vec![
+        generated_request_context("request-context:a", "catalogue A"),
+        fixtures::user("u1", "one"),
+        generated_request_context("request-context:b", "catalogue B"),
+        fixtures::user("u2", "two"),
+    ];
+
+    let projected = project_request_context(&history, RequestContextProjection::Keep);
+
+    assert_eq!(projected, history);
+    assert_eq!(
+        projected
+            .iter()
+            .map(|message| message.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["request-context:a", "u1", "request-context:b", "u2"]
+    );
+}
+
+#[test]
+fn reverted_request_context_keeps_every_context_event_in_order() {
+    let history = vec![
+        generated_request_context("request-context:a1", "catalogue A"),
+        fixtures::user("u1", "one"),
+        generated_request_context("request-context:b", "catalogue B"),
+        fixtures::user("u2", "two"),
+        generated_request_context("request-context:a2", "catalogue A"),
+        fixtures::user("u3", "three"),
+    ];
+
+    let projected = project_request_context(&history, RequestContextProjection::Keep);
+
+    assert_eq!(projected, history);
+}
+
+#[test]
+fn clearing_request_context_drops_only_generated_context_messages() {
+    let history = vec![
+        generated_request_context("request-context:a", "catalogue A"),
+        fixtures::user("u1", "one"),
+        generated_request_context("request-context:b", "catalogue B"),
+        fixtures::user("u2", "two"),
+    ];
+
+    let projected = project_request_context(&history, RequestContextProjection::Clear);
+
+    assert_eq!(projected, vec![history[1].clone(), history[3].clone()]);
 }
 
 #[test]
@@ -402,6 +481,47 @@ fn assert_mode(assets: &PromptAssets, mode: Mode, expected: &[&str], digest: &st
 
 fn schema_digest(tools: &[ToolDefinition]) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(tools).unwrap()))
+}
+
+#[test]
+fn repeated_prompt_compilation_serializes_byte_identically_regardless_of_input_order() {
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let compiler = PromptCompiler::new(assets);
+    let tools = vec![
+        ToolDefinition {
+            name: "zeta_lookup".into(),
+            description: "zeta".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        },
+        ToolDefinition {
+            name: "alpha_lookup".into(),
+            description: "alpha".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        },
+    ];
+    let mut reversed = tools.clone();
+    reversed.reverse();
+    let model = ModelSpec::new("model");
+
+    let first = compiler
+        .prompt_spec(Mode::Agent, &model, &tools, false)
+        .unwrap();
+    let second = compiler
+        .prompt_spec(Mode::Agent, &model, &reversed, false)
+        .unwrap();
+
+    assert_eq!(first.instructions, second.instructions);
+    assert_eq!(
+        serde_json::to_vec(&first.tools).unwrap(),
+        serde_json::to_vec(&second.tools).unwrap()
+    );
+    assert_eq!(first.tools[first.tools.len() - 2].name, "alpha_lookup");
+    assert_eq!(first.tools.last().unwrap().name, "zeta_lookup");
 }
 
 #[test]

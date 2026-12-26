@@ -705,7 +705,6 @@ async fn reused_current_input_and_attachment_survive_retry_and_automatic_compact
         initial_messages: vec![current_input.clone()],
         action: RunAction::Start,
         base_checkpoint_id: history_checkpoint,
-        request_context_override: Some(String::new()),
     };
     store.claim_run(&prepared).await.unwrap();
     let (current_checkpoint, inserted) = store

@@ -235,12 +235,7 @@ pub(crate) async fn prepare(
         }
     }
     let request_context_text =
-        break_messages::compile_request_context_text(&visible_context, mcp_mode)?;
-    let request_context_override = Some(if compacting {
-        String::new()
-    } else {
-        request_context_text.clone()
-    });
+        break_messages::compile_request_context_text(&visible_context, mcp_mode);
     let subagents_disabled = subagent_model_overrides
         .first()
         .is_some_and(|(_, selection)| {
@@ -457,7 +452,6 @@ pub(crate) async fn prepare(
             initial_messages,
             action,
             base_checkpoint_id,
-            request_context_override,
         },
         CursorRunContext {
             request_id: request_id.into(),

@@ -51,7 +51,6 @@ async fn finalizing_rejects_late_messages_for_the_next_run() {
             pending_tool_round: None,
         },
         base_checkpoint_id,
-        request_context_override: None,
     };
     let (port, mut session, handle) = run::channel(prepared.run_id.clone(), 32);
     let cancellation = handle.cancellation();
@@ -114,7 +113,6 @@ async fn break_messages_emits_one_cycle_boundary_before_the_runtime_commit() {
             pending_tool_round: None,
         },
         base_checkpoint_id,
-        request_context_override: None,
     };
     let (port, mut session, handle) = run::channel(prepared.run_id.clone(), 32);
     let cancellation = handle.cancellation();
@@ -192,7 +190,6 @@ async fn a_replaced_run_cannot_overwrite_its_cancelled_status() {
             pending_tool_round: None,
         },
         base_checkpoint_id,
-        request_context_override: None,
     };
     let first = prepared("first");
     let second = prepared("second");

@@ -270,11 +270,7 @@ pub fn mcp_catalog_budget(window: u64) -> u64 {
     (window / 20).min(MCP_CATALOG_COMPACT_TOKENS)
 }
 
-pub fn compile_context(
-    context: &pb::RequestContext,
-    today: &str,
-    mcp_mode: McpCatalogMode,
-) -> String {
+pub fn compile_context(context: &pb::RequestContext, mcp_mode: McpCatalogMode) -> String {
     let mut sections = Vec::new();
     let mut transcripts = None;
     if let Some(env) = &context.env {
@@ -284,14 +280,16 @@ pub fn compile_context(
             .map(String::as_str)
             .unwrap_or("");
         let repo = context.git_repos.iter().find(|repo| repo.path == workspace);
+        // No calendar date here: the per-turn runtime message already stamps
+        // the time, and a context that changed at midnight would invalidate the
+        // cached prefix of every conversation in progress.
         sections.push(format!(
-            "<user_info>\nOS Version: {}\n\nShell: {}\n\nWorkspace Path: {}\n\nIs directory a git repo: {}\n\nTerminals folder: {}\n\nToday's date: {}\n\nNote: Prefer using absolute paths over relative paths as tool call args when possible.\n</user_info>",
+            "<user_info>\nOS Version: {}\n\nShell: {}\n\nWorkspace Path: {}\n\nIs directory a git repo: {}\n\nTerminals folder: {}\n\nNote: Prefer using absolute paths over relative paths as tool call args when possible.\n</user_info>",
             env.os_version,
             env.shell,
             workspace,
             repo.map(|repo| format!("Yes, at {}", repo.path)).unwrap_or_else(|| "No".into()),
             env.terminals_folder,
-            today,
         ));
         if !env.agent_transcripts_folder.is_empty() {
             transcripts = Some(format!(
@@ -1130,7 +1128,7 @@ mod tests {
     #[test]
     fn no_catalogue_or_routes_adds_no_discovery_text() {
         for context in [pb::RequestContext::default(), catalog(0)] {
-            assert!(compile_context(&context, "", compact_mode(4_000)).is_empty());
+            assert!(compile_context(&context, compact_mode(4_000)).is_empty());
         }
         assert!(compile_mcp_section(&catalog(1), McpCatalogMode::None).is_empty());
     }
@@ -1150,7 +1148,7 @@ mod tests {
             instructions: "Require explicit approval before writes.".into(),
         });
         for mode in [compact_mode(0), McpCatalogMode::None] {
-            let output = compile_context(&context, "", mode);
+            let output = compile_context(&context, mode);
             assert!(output.contains("Never modify production data."));
             assert!(output.contains("Require explicit approval before writes."));
             assert!(!output.contains("GetMcpTools"));

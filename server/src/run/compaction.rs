@@ -293,9 +293,8 @@ pub(super) fn fallback_summary(messages: &[CanonicalMessage]) -> String {
 mod tests {
     use super::*;
     use crate::model::{
-        project_messages, project_request_context_once, CanonicalMessage, CheckpointId,
-        ContentPart, ConversationId, ModelSpec, Origin, PromptSpec, Role, RunAction, RunId,
-        RunKind, ToolDefinition,
+        project_messages, CanonicalMessage, CheckpointId, ContentPart, ConversationId, ModelSpec,
+        Origin, PromptSpec, Role, RunAction, RunId, RunKind, ToolDefinition,
     };
 
     fn prepared(context_window_tokens: u64) -> PreparedRun {
@@ -314,7 +313,6 @@ mod tests {
             initial_messages: Vec::new(),
             action: RunAction::Start,
             base_checkpoint_id: CheckpointId(1),
-            request_context_override: None,
         }
     }
 
@@ -584,30 +582,6 @@ mod tests {
         assert_eq!(
             compaction_estimate(&prepared(window - 10), &projected, None),
             Some(estimated)
-        );
-    }
-
-    #[test]
-    fn compact_request_context_projection_fits_the_budget() {
-        let prepared = prepared(40_000);
-        let full = CanonicalMessage::text(
-            "request-context:identity",
-            Role::User,
-            Origin::Prompt,
-            "x".repeat(200_000),
-        );
-
-        let raw = project_messages(std::slice::from_ref(&full)).unwrap();
-        assert!(
-            compaction_estimate(&prepared, &raw, None).is_some(),
-            "the persisted full catalogue alone must overflow the budget"
-        );
-
-        let compact = project_request_context_once(&[full], Some("compact catalogue"));
-        let projected = project_messages(&compact).unwrap();
-        assert!(
-            compaction_estimate(&prepared, &projected, None).is_none(),
-            "the compact projection must fit the same budget"
         );
     }
 

@@ -185,9 +185,9 @@ impl RunEngine {
                 Ok(messages) => messages,
                 Err(error) => return (RunOutcome::Failed(error.into()), usage),
             };
-            let projected_messages = crate::model::project_request_context_once(
+            let projected_messages = crate::model::project_request_context(
                 &messages,
-                prepared.request_context_override.as_deref(),
+                prepared.request_context_projection(),
             );
             let mut history = match crate::model::project_messages(&projected_messages) {
                 Ok(history) => history,
@@ -787,10 +787,8 @@ impl RunEngine {
             .iter()
             .map(|message| message.message_id.as_str())
             .collect::<HashSet<_>>();
-        let projected_messages = crate::model::project_request_context_once(
-            messages,
-            prepared.request_context_override.as_deref(),
-        );
+        let projected_messages =
+            crate::model::project_request_context(messages, prepared.request_context_projection());
         let (compactable, retained_request_context) =
             super::compaction::partition(&projected_messages, &current_ids);
         let retained_request_context = retained_request_context.and_then(|retained| {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.42 — 2026-12-26
+
+- **修复（请求上下文投影打断 provider 前缀缓存）**：`model/projection.rs` 的 `project_request_context_once()` 每轮只保留最新一条 `request-context:*` 并覆盖其文本；上下文变化（git status、规则、MCP 目录、模型窗口等）时历史里的旧副本被删除、后续消息整体前移，经 Magpie 转 Anthropic 的相邻调用在缓存 TTL 内出现 `cache_read≈0` 与整段 `cache_write`。改为 `project_request_context(messages, RequestContextProjection::{Keep, Clear})`：普通轮次与自动压缩为 `Keep`（已存上下文全部原样保留，变化时由 `compile/run.rs` 在尾部追加新事件），仅显式 `RunAction::Compact`（`/summarize`）为 `Clear`；`PreparedRun.request_context_override` 字段删除，投影模式由 `PreparedRun::request_context_projection()` 从 `RunAction` 推出。自动压缩仍通过 `compaction::partition()` 保留最新上下文，检查点为 `[最新上下文, 摘要]`。
+- **新增（前缀指纹诊断）**：`provider::prefix_fingerprint()` 对 `instructions`、序列化后的 `tools`、最新 `request-context` 文本取 SHA-256 前 8 字节，`ProviderRouter::stream` 每次调用输出一行 `provider prefix fingerprint`（`instructions` / `tools` / `request_context`），用于把缓存中断归因到具体变化项。
+- **改进（稳定上下文去重）**：`<user_info>` 移除 `Today's date`（每轮 runtime 消息的 `<timestamp>` 已含日期时间时区），`compile_context()` 去掉 `today` 参数，`compile_request_context_text()` 不再需要时区。
+- **测试**：`prefix_stability` 新增 Keep 精确前缀、上下文变化尾部追加、A→B→A 保留三条、Clear 仅剔除生成上下文、同输入工具乱序仍逐字节一致；`model/projection` 单测改为 Keep/Clear；`context_budget` 用跨 Run 前缀断言替换旧的 override 断言；新增 `prefix_fingerprint` 单测。
+- 版本号升至 0.2.42。
+
 ## 0.2.40 — 2026-12-18
 
 - **修复（checkpoint 中 system 消息被编码为数组，issue #36）**：`cursor/checkpoint/messages/encode.rs` 的 `stable_messages()` 将系统提示词构造成 `ProjectedContent::Parts([Text])`，`wire_message()` 对所有角色统一调用 `wire_content()`，将 `Parts` 序列化为数组 `[{"type":"text",...}]`。Magpie 会话写入的 system root 因此为数组；切回官方模型或混用模型继续对话时，Cursor 校验 blob 会报 `Invalid conversation message: System message content must be a string, got array`。

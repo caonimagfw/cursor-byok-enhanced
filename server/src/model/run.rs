@@ -2,8 +2,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CanonicalMessage, CheckpointId, ConversationId, ModelSpec, PromptSpec, RunId, ToolCall,
-    ToolRoundAssistant,
+    CanonicalMessage, CheckpointId, ConversationId, ModelSpec, PromptSpec,
+    RequestContextProjection, RunId, ToolCall, ToolRoundAssistant,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -57,8 +57,16 @@ pub struct PreparedRun {
     pub initial_messages: Vec<CanonicalMessage>,
     pub action: RunAction,
     pub base_checkpoint_id: CheckpointId,
-    /// Model-facing replacement for the newest generated request context.
-    /// `None` preserves it; `Some("")` clears it. Stored messages are unchanged.
-    #[serde(default)]
-    pub request_context_override: Option<String>,
+}
+
+impl PreparedRun {
+    /// Generated request context is append-only history; only an explicit
+    /// compaction request may reset it.
+    pub fn request_context_projection(&self) -> RequestContextProjection {
+        if self.action == RunAction::Compact {
+            RequestContextProjection::Clear
+        } else {
+            RequestContextProjection::Keep
+        }
+    }
 }

@@ -12,9 +12,13 @@ mod router;
 use std::pin::Pin;
 
 use futures_util::Stream;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use crate::{model::ModelInvocation, Result};
+use crate::{
+    model::{ContentPart, ModelInvocation, ModelRequest, ProjectedContent, ProjectedMessage},
+    Result,
+};
 
 pub use anthropic::AnthropicProvider;
 pub use event::*;
@@ -148,6 +152,47 @@ fn apply_openai_prompt_cache_key(body: &mut serde_json::Value, model_id: &str) -
     Ok(())
 }
 
+/// Digests of the parts a provider prompt cache keys on. Comparing them across
+/// consecutive calls shows which part moved when a cache hit is lost.
+pub(crate) struct PrefixFingerprint {
+    pub(crate) instructions: String,
+    pub(crate) tools: String,
+    pub(crate) request_context: String,
+}
+
+pub(crate) fn prefix_fingerprint(request: &ModelRequest) -> Result<PrefixFingerprint> {
+    let tools = serde_json::to_vec(&request.prompt.tools)?;
+    let request_context = request
+        .history
+        .iter()
+        .rev()
+        .find(|message| message.message_id.starts_with("request-context:"))
+        .map(latest_request_context_text)
+        .unwrap_or_default();
+    Ok(PrefixFingerprint {
+        instructions: digest_hex(request.prompt.instructions.as_bytes()),
+        tools: digest_hex(&tools),
+        request_context: digest_hex(request_context.as_bytes()),
+    })
+}
+
+fn latest_request_context_text(message: &ProjectedMessage) -> String {
+    match &message.content {
+        ProjectedContent::Parts(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+fn digest_hex(bytes: &[u8]) -> String {
+    hex::encode(&Sha256::digest(bytes)[..8])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +261,55 @@ mod tests {
             panic!("expected provider error");
         };
         assert_eq!(message, expected);
+    }
+
+    fn fingerprint_request(context_text: &str) -> ModelRequest {
+        let context = ProjectedMessage {
+            message_id: "request-context:a".into(),
+            role: crate::model::Role::User,
+            content: ProjectedContent::Parts(vec![ContentPart::Text {
+                text: context_text.into(),
+            }]),
+        };
+        let runtime = ProjectedMessage {
+            message_id: "runtime:user".into(),
+            role: crate::model::Role::User,
+            content: ProjectedContent::Parts(vec![ContentPart::Text {
+                text: "hello".into(),
+            }]),
+        };
+        ModelRequest {
+            prompt: crate::model::PromptSpec {
+                instructions: "instructions".into(),
+                tools: vec![crate::model::ToolDefinition {
+                    name: "Read".into(),
+                    description: "Read a file".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }],
+            },
+            model: crate::model::ModelSpec::new("model"),
+            history: vec![context, runtime],
+        }
+    }
+
+    #[test]
+    fn prefix_fingerprint_is_stable_until_a_prefixed_part_changes() {
+        let first = prefix_fingerprint(&fingerprint_request("catalogue")).unwrap();
+        let same = prefix_fingerprint(&fingerprint_request("catalogue")).unwrap();
+        assert_eq!(first.instructions, same.instructions);
+        assert_eq!(first.tools, same.tools);
+        assert_eq!(first.request_context, same.request_context);
+
+        let moved_context = prefix_fingerprint(&fingerprint_request("catalogue v2")).unwrap();
+        assert_eq!(moved_context.instructions, first.instructions);
+        assert_eq!(moved_context.tools, first.tools);
+        assert_ne!(moved_context.request_context, first.request_context);
+
+        let mut moved_tools = fingerprint_request("catalogue");
+        moved_tools.prompt.tools[0].description = "Read a file v2".into();
+        let moved_tools = prefix_fingerprint(&moved_tools).unwrap();
+        assert_eq!(moved_tools.instructions, first.instructions);
+        assert_ne!(moved_tools.tools, first.tools);
+        assert_eq!(moved_tools.request_context, first.request_context);
     }
 }

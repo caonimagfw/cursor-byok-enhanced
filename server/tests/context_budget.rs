@@ -39,7 +39,6 @@ async fn prepared(store: &Store, run_id: &str, input: &str) -> PreparedRun {
         )],
         action: RunAction::Start,
         base_checkpoint_id,
-        request_context_override: Some(String::new()),
     }
 }
 
@@ -120,53 +119,39 @@ async fn explicit_compaction_overflow_is_terminal_without_http_status() {
 }
 
 #[tokio::test]
-async fn resumed_empty_context_override_removes_full_catalogue_without_rewriting_history() {
+async fn follow_up_run_extends_the_previous_provider_history_as_a_prefix() {
     let (_directory, store) = fixtures::temp_store().await;
     let provider = fake_provider::FakeProvider::default();
     provider.push(response("first answer", 1));
-    provider.push(response("resumed answer", 1));
-    let full_context = CanonicalMessage::text(
-        "request-context:full",
+    provider.push(response("second answer", 1));
+    let context = CanonicalMessage::text(
+        "request-context:cursor:user:seed",
         Role::User,
         Origin::Prompt,
-        "full catalogue".repeat(40_000),
+        "catalogue".repeat(1_000),
     );
     let mut seed = prepared(&store, "seed", "hello").await;
-    seed.initial_messages.insert(0, full_context.clone());
-    seed.request_context_override = Some("compact catalogue".into());
+    seed.initial_messages.insert(0, context.clone());
     assert_eq!(
         execute(&store, &provider, seed).await,
         (RunOutcome::Completed, 0)
     );
-    let mut resumed = prepared(&store, "resume", "unused").await;
-    resumed.initial_messages.clear();
-    resumed.action = RunAction::Resume {
-        pending_tool_round: None,
-    };
+    let follow_up = prepared(&store, "follow-up", "next").await;
     assert_eq!(
-        execute(&store, &provider, resumed).await,
+        execute(&store, &provider, follow_up).await,
         (RunOutcome::Completed, 0)
     );
     let requests = provider.requests();
     assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].history[..requests[0].history.len()],
+        requests[0].history[..],
+        "the next run must extend the provider history without rewriting it"
+    );
     assert!(requests[1]
         .history
         .iter()
-        .all(|message| !message.message_id.starts_with("request-context:")));
-    assert_eq!(
-        requests[1].history.last().unwrap().message_id,
-        "runtime:continue"
-    );
-    let stored = store
-        .load_current_messages(&ConversationId::new("conversation"))
-        .await
-        .unwrap();
-    assert_eq!(
-        stored
-            .iter()
-            .find(|message| message.message_id == full_context.message_id),
-        Some(&full_context)
-    );
+        .any(|message| message.message_id == context.message_id));
 }
 
 #[tokio::test]

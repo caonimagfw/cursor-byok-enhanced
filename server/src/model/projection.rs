@@ -29,41 +29,30 @@ pub struct ProjectedMessage {
     pub content: ProjectedContent,
 }
 
-/// Projects the newest generated request context without changing stored messages.
-/// `None` preserves its text; `Some("")` clears it; other values replace its text.
-pub fn project_request_context_once(
+/// How provider-visible history treats generated `request-context:*` messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestContextProjection {
+    /// Keep stored context messages untouched so earlier turns remain an exact
+    /// prefix; a changed context is only ever appended as a new message.
+    Keep,
+    /// Drop every generated context message for an explicit compaction reset.
+    Clear,
+}
+
+/// Projects generated request context for one provider call without changing
+/// stored messages.
+pub fn project_request_context(
     messages: &[CanonicalMessage],
-    override_text: Option<&str>,
+    projection: RequestContextProjection,
 ) -> Vec<CanonicalMessage> {
-    let Some(newest) = messages.iter().rposition(is_request_context) else {
-        return messages.to_vec();
-    };
-    messages
-        .iter()
-        .enumerate()
-        .filter(|(index, message)| {
-            !is_request_context(message) || (*index == newest && override_text != Some(""))
-        })
-        .map(|(index, message)| {
-            if index == newest {
-                if let Some(text) = override_text {
-                    if let MessageContent::Parts { parts } = &message.content {
-                        if matches!(parts.as_slice(), [ContentPart::Text { .. }]) {
-                            return CanonicalMessage {
-                                content: MessageContent::Parts {
-                                    parts: vec![ContentPart::Text {
-                                        text: text.to_string(),
-                                    }],
-                                },
-                                ..message.clone()
-                            };
-                        }
-                    }
-                }
-            }
-            message.clone()
-        })
-        .collect()
+    match projection {
+        RequestContextProjection::Keep => messages.to_vec(),
+        RequestContextProjection::Clear => messages
+            .iter()
+            .filter(|message| !is_request_context(message))
+            .cloned()
+            .collect(),
+    }
 }
 
 pub(crate) fn is_request_context(message: &CanonicalMessage) -> bool {
@@ -270,65 +259,50 @@ mod tests {
     }
 
     #[test]
-    fn request_context_projection_keeps_only_the_newest_copy() {
+    fn keep_projection_preserves_every_stored_context_message() {
         let messages = [
-            request_context("request-context:a", "old full catalogue"),
+            request_context("request-context:a", "first catalogue"),
             CanonicalMessage::text("user-1", Role::User, Origin::Prompt, "hello"),
-            request_context("request-context:b", "new full catalogue"),
+            request_context("request-context:b", "second catalogue"),
+            CanonicalMessage::text("user-2", Role::User, Origin::Prompt, "next"),
         ];
 
-        let projected = project_request_context_once(&messages, Some("compact catalogue"));
-        let contexts = projected
-            .iter()
-            .filter(|message| message.message_id.starts_with("request-context:"))
-            .collect::<Vec<_>>();
-        assert_eq!(contexts.len(), 1);
-        assert_eq!(contexts[0].message_id, "request-context:b");
-        let MessageContent::Parts { parts } = &contexts[0].content else {
-            panic!("expected textual request context");
-        };
-        assert_eq!(
-            parts,
-            &vec![ContentPart::Text {
-                text: "compact catalogue".into()
-            }]
-        );
-        // The stored messages were not modified.
-        assert!(matches!(
-            &messages[2].content,
-            MessageContent::Parts { parts } if parts == &vec![ContentPart::Text { text: "new full catalogue".into() }]
-        ));
+        let projected = project_request_context(&messages, RequestContextProjection::Keep);
+        assert_eq!(projected, messages);
     }
 
     #[test]
-    fn request_context_projection_without_context_is_a_copy() {
+    fn projection_without_context_is_a_copy() {
         let messages = [CanonicalMessage::text(
             "user-1",
             Role::User,
             Origin::Prompt,
             "hello",
         )];
-        let projected = project_request_context_once(&messages, Some("ignored"));
-        assert_eq!(projected, messages);
+        for projection in [
+            RequestContextProjection::Keep,
+            RequestContextProjection::Clear,
+        ] {
+            assert_eq!(project_request_context(&messages, projection), messages);
+        }
     }
 
     #[test]
-    fn empty_request_context_override_clears_all_generated_copies() {
+    fn clear_projection_drops_all_generated_context_messages() {
         let messages = [
             request_context("request-context:a", "old full catalogue"),
             CanonicalMessage::text("user", Role::User, Origin::User, "keep my input"),
             request_context("request-context:b", "latest catalogue"),
         ];
         assert_eq!(
-            project_request_context_once(&messages, Some("")),
+            project_request_context(&messages, RequestContextProjection::Clear),
             vec![messages[1].clone()]
         );
-        assert_eq!(project_request_context_once(&messages, None), messages[1..]);
         assert_eq!(messages.len(), 3);
     }
 
     #[test]
-    fn request_context_projection_preserves_user_messages_and_attachments() {
+    fn clear_projection_preserves_user_messages_and_attachments() {
         let messages = [
             CanonicalMessage::text(
                 "request-context:user",
@@ -353,7 +327,7 @@ mod tests {
             request_context("request-context:generated", "catalogue"),
         ];
         assert_eq!(
-            project_request_context_once(&messages, Some("")),
+            project_request_context(&messages, RequestContextProjection::Clear),
             messages[..2]
         );
     }
