@@ -98,7 +98,9 @@ jobs:
         with:
           ref: ${{ env.ENGINE_TAG }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned: 1.102.0's mingw Windows build crashed with 0xC0000005 at startup
+      # (engine-0.2.42), so the release toolchain must not float with stable.
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
@@ -142,7 +144,7 @@ jobs:
         with:
           ref: ${{ env.ENGINE_TAG }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: x86_64-pc-windows-gnu
 

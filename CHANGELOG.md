@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.43 — 2026-12-26
+
+- **修复（Windows 引擎启动即崩溃，0xC0000005）**：`engine-0.2.42` 由未固定的 `dtolnay/rust-toolchain@stable` 构建，构建时 stable 已切到 1.102.0（rustc `4fe83d83`），其 mingw 交叉编译产物在 Windows 上执行 `--version` 即以访问冲突退出（PowerShell 退出码 -1073741819），插件 `verifyEngine` 因此报 `cursor-magpie-bridge-0.2.42-win32-x64.exe failed:`。`engine-0.2.41` 由 1.100.1（rustc `20ddd017`）构建，工作正常。
+- **修复方式**：`engine-assets.yml`、`ci.yml`、`release.yml` 的 Rust 工具链固定为 `1.100.1`，不再随 stable 浮动；重新发布 `engine-0.2.43`。
+- 版本号升至 0.2.43。
+
 ## 0.2.42 — 2026-12-26
 
 - **修复（请求上下文投影打断 provider 前缀缓存）**：`model/projection.rs` 的 `project_request_context_once()` 每轮只保留最新一条 `request-context:*` 并覆盖其文本；上下文变化（git status、规则、MCP 目录、模型窗口等）时历史里的旧副本被删除、后续消息整体前移，经 Magpie 转 Anthropic 的相邻调用在缓存 TTL 内出现 `cache_read≈0` 与整段 `cache_write`。改为 `project_request_context(messages, RequestContextProjection::{Keep, Clear})`：普通轮次与自动压缩为 `Keep`（已存上下文全部原样保留，变化时由 `compile/run.rs` 在尾部追加新事件），仅显式 `RunAction::Compact`（`/summarize`）为 `Clear`；`PreparedRun.request_context_override` 字段删除，投影模式由 `PreparedRun::request_context_projection()` 从 `RunAction` 推出。自动压缩仍通过 `compaction::partition()` 保留最新上下文，检查点为 `[最新上下文, 摘要]`。

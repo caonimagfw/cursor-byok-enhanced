@@ -14,7 +14,7 @@
 
 - 上游 tag：`v1.0.1` → `2068ab20513288e6a0289d33febe872a30608610`
 - 归档 HEAD：`31e9f5cbc98a7d28cffcb5efbb9323cd3e143354`
-- 当前引擎版本：`0.2.42`，发布标签 `engine-0.2.42`（含 append-only 请求上下文投影、前缀指纹诊断、`<user_info>` 去日期）
+- 当前引擎版本：`0.2.43`，发布标签 `engine-0.2.43`（含 append-only 请求上下文投影、前缀指纹诊断、`<user_info>` 去日期；工具链固定 1.100.1 修复 Windows 启动崩溃）
 
 ## 二、独立使用与发布
 
@@ -91,7 +91,8 @@ cargo build --manifest-path "$build/source/Cargo.toml" --locked --release \
 
 | 引擎版本 | 插件版本 | 主要内容 |
 |---|---|---|
-| `0.2.42` | —（待插件同步） | 请求上下文投影改为 append-only（`Keep`/`Clear`，仅显式压缩清除），不再删旧副本或覆盖上下文文本；provider 每次调用记录 instructions / tools / request-context 前缀指纹；`<user_info>` 移除重复日期 |
+| `0.2.43` | —（待插件同步） | 重新发布 0.2.42 内容，Rust 工具链固定 `1.100.1`（1.102.0 的 Windows 构建启动即 0xC0000005）；请求上下文投影 append-only、前缀指纹诊断、`<user_info>` 去日期 |
+| `0.2.42` | — | 请求上下文投影改为 append-only（`Keep`/`Clear`，仅显式压缩清除），不再删旧副本或覆盖上下文文本；provider 每次调用记录 instructions / tools / request-context 前缀指纹；`<user_info>` 移除重复日期；Windows 构建损坏，已由 0.2.43 取代 |
 | `0.2.41` | `0.2.93` | 根运行与子代理统一 MCP 目录 Compact 阈值与按需发现去重（已覆盖的 MCP 工具不重复进入 `tools[]`）；新增 `0010` 索引、非详细日志流式计字节、详细日志 7 天自动到期、分批 blob GC（`--gc-blobs`）与轻量模式 `memoryLimitMB` 有界缓存 |
 | `0.2.40` | `0.2.90` | 修复 checkpoint system 消息编码为数组导致官方模型继续会话报 `System message content must be a string, got array`（issue #36）；system root 输出字符串，旧会话用 Magpie 模型发送一轮即可重写 |
 | `0.2.39` | —（桌面 1.0.6） | 桌面端 Agent Review / Auto-Review 设置持久化与实时生效、审核模型支持内置 hash/模型 id/插件模型、模型备注可选回退显示名称 |
