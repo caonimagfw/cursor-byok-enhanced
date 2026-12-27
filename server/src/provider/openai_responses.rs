@@ -68,8 +68,11 @@ impl Provider for OpenAiResponsesProvider {
         let config = self.config.clone();
         let recorder = self.recorder.clone();
         Box::pin(try_stream! {
-            let ModelInvocation { call_id, request, .. } = invocation;
-            let input = responses_input(&request.history)?;
+            let ModelInvocation { call_id, request, conversation_id, .. } = invocation;
+            let replay = effective_replay(&conversation_id);
+            let input = responses_input_with(&request.history, replay)?;
+            let trimmed = replay != ReasoningReplay::All
+                && input.len() != responses_input_with(&request.history, ReasoningReplay::All)?.len();
             let mut body = json!({
                 "model": request.model.model_id, "input": input, "stream": true,
                 "instructions": request.prompt.instructions,
@@ -83,19 +86,38 @@ impl Provider for OpenAiResponsesProvider {
             }
             apply_model(&mut body, &request.model, config.max_output_tokens)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
-            apply_openai_prompt_cache_key(&mut body)?;
+            apply_openai_prompt_cache_key(&mut body, &conversation_id)?;
             apply_body_allowlist(&mut body, config.allowed_body_fields.as_ref())?;
             let request_headers = recorded_headers(&config, &[("content-type", "application/json")]);
             if let Some(recorder) = &recorder {
                 recorder.request(request_headers.clone(), &body).await?;
             }
-            let attempt = send_once(
+            let send = |body: Value| send_once(
                 "OpenAI Responses",
-                || client.post(&config.request_url)
-                    .bearer_auth(&config.api_key).headers(config.custom_headers.clone()).json(&body),
+                {
+                    let client = client.clone();
+                    let config = config.clone();
+                    move || client.post(&config.request_url)
+                        .bearer_auth(&config.api_key).headers(config.custom_headers.clone()).json(&body)
+                },
                 &cancellation,
                 recorder.as_ref(),
-            ).await?;
+            );
+            let attempt = match send(body.clone()).await {
+                Err(error) if trimmed && is_reasoning_replay_error(&error) => {
+                    // The upstream rejected the trimmed history (for example a
+                    // reasoning signature chain check). Resend once with every
+                    // reasoning item and keep that mode for this conversation.
+                    tracing::warn!(%error, conversation_id = %conversation_id, "reasoning replay trimmed history rejected; retrying with full replay");
+                    remember_full_replay(&conversation_id);
+                    body["input"] = Value::Array(responses_input_with(&request.history, ReasoningReplay::All)?);
+                    if let Some(recorder) = &recorder {
+                        recorder.request(request_headers.clone(), &body).await?;
+                    }
+                    send(body.clone()).await?
+                }
+                other => other?,
+            };
             let Attempt::Response(response) = attempt else { return };
             yield ModelEvent::Start { model_call_id: call_id };
             let chunk_recorder = recorder.clone();
@@ -383,9 +405,107 @@ fn apply_model(
     Ok(())
 }
 
+/// Which assistant reasoning items are replayed to the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReasoningReplay {
+    /// Gateway-wrapped (`magpie-claude1:`) reasoning only for the current user
+    /// turn; native reasoning in full.
+    Auto,
+    /// All reasoning only for the current user turn.
+    CurrentTurn,
+    /// Every stored reasoning item.
+    All,
+}
+
+impl ReasoningReplay {
+    pub(crate) fn from_env() -> Self {
+        match std::env::var("CURSOR_BYOK_REASONING_REPLAY")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "all" => Self::All,
+            "current_turn" => Self::CurrentTurn,
+            _ => Self::Auto,
+        }
+    }
+}
+
+const GATEWAY_REASONING_PREFIX: &str = "magpie-claude1:";
+
+fn is_gateway_reasoning(item: &Value) -> bool {
+    item.get("encrypted_content")
+        .and_then(Value::as_str)
+        .is_some_and(|content| content.starts_with(GATEWAY_REASONING_PREFIX))
+}
+
+/// Index of the last real user prompt; tool results and injected request
+/// context do not start a new turn, so the cut moves only at turn boundaries
+/// and the prefix stays byte-identical across tool calls within one turn.
+fn current_turn_start(messages: &[ProjectedMessage]) -> usize {
+    messages
+        .iter()
+        .rposition(|message| {
+            message.role == Role::User
+                && matches!(message.content, ProjectedContent::Parts(_))
+                && !message.message_id.starts_with("request-context:")
+        })
+        .unwrap_or(0)
+}
+
+/// Conversations whose upstream rejected trimmed reasoning history.
+static FULL_REPLAY_CONVERSATIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn effective_replay(conversation_id: &str) -> ReasoningReplay {
+    let full = FULL_REPLAY_CONVERSATIONS
+        .lock()
+        .map(|set| set.contains(conversation_id))
+        .unwrap_or(false);
+    if full {
+        ReasoningReplay::All
+    } else {
+        ReasoningReplay::from_env()
+    }
+}
+
+fn remember_full_replay(conversation_id: &str) {
+    if let Ok(mut set) = FULL_REPLAY_CONVERSATIONS.lock() {
+        set.insert(conversation_id.to_string());
+    }
+}
+
+/// A 4xx that names reasoning or its signature; only these trigger the
+/// full-replay fallback, so ordinary errors keep their normal retry policy.
+fn is_reasoning_replay_error(error: &Error) -> bool {
+    let Error::Provider(message) = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    let client_error = [" 400 ", " 409 ", " 422 "]
+        .iter()
+        .any(|code| message.contains(code));
+    client_error
+        && ["signature", "reasoning", "encrypted_content", "thinking"]
+            .iter()
+            .any(|needle| message.contains(needle))
+}
+
+#[cfg(test)]
 fn responses_input(messages: &[ProjectedMessage]) -> Result<Vec<Value>> {
+    responses_input_with(messages, ReasoningReplay::from_env())
+}
+
+fn responses_input_with(
+    messages: &[ProjectedMessage],
+    replay: ReasoningReplay,
+) -> Result<Vec<Value>> {
+    let turn_start = current_turn_start(messages);
     let mut input = Vec::new();
-    for message in messages {
+    for (position, message) in messages.iter().enumerate() {
+        let in_current_turn = position >= turn_start;
         match &message.content {
             ProjectedContent::Parts(parts) => {
                 push_responses_parts(&mut input, &message.role, parts)?
@@ -419,9 +539,15 @@ fn responses_input(messages: &[ProjectedMessage]) -> Result<Vec<Value>> {
                         .ok_or_else(|| {
                             Error::Protocol("OpenAI Responses replay state is missing items".into())
                         })?;
+                    let keep = |item: &&Value| match replay {
+                        ReasoningReplay::All => true,
+                        ReasoningReplay::CurrentTurn => in_current_turn,
+                        ReasoningReplay::Auto => in_current_turn || !is_gateway_reasoning(item),
+                    };
                     input.extend(
                         items
                             .iter()
+                            .filter(keep)
                             .map(response_reasoning_input)
                             .collect::<Result<Vec<_>>>()?,
                     );
@@ -543,6 +669,7 @@ pub(crate) fn responses_usage(value: &Value) -> Usage {
             .pointer("/output_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64),
         sanitized: false,
+        trust: Default::default(),
     }
 }
 
@@ -587,5 +714,88 @@ mod tests {
                 "encrypted_content": "opaque"
             })]
         );
+    }
+
+    fn assistant(id: &str, encrypted: &str) -> ProjectedMessage {
+        ProjectedMessage {
+            message_id: id.into(),
+            role: Role::Assistant,
+            content: ProjectedContent::Assistant {
+                text: String::new(),
+                thinking: String::new(),
+                replay_state: Some(ProviderReplayState {
+                    provider_kind: "openai_responses".into(),
+                    value: json!({"items": [{"type": "reasoning", "id": id, "encrypted_content": encrypted}]}),
+                }),
+                calls: Vec::new(),
+            },
+        }
+    }
+
+    fn user(id: &str) -> ProjectedMessage {
+        ProjectedMessage {
+            message_id: id.into(),
+            role: Role::User,
+            content: ProjectedContent::Parts(vec![ContentPart::Text { text: "hi".into() }]),
+        }
+    }
+
+    fn reasoning_ids(input: &[Value]) -> Vec<&str> {
+        input
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .filter_map(|item| item["id"].as_str())
+            .collect()
+    }
+
+    #[test]
+    fn auto_replay_drops_gateway_reasoning_from_earlier_turns_only() {
+        let messages = [
+            user("u1"),
+            assistant("old-gw", "magpie-claude1:AAAA"),
+            assistant("old-native", "gAAAAnative"),
+            user("u2"),
+            assistant("new-gw", "magpie-claude1:BBBB"),
+        ];
+        let auto = responses_input_with(&messages, ReasoningReplay::Auto).unwrap();
+        assert_eq!(reasoning_ids(&auto), vec!["old-native", "new-gw"]);
+        let current = responses_input_with(&messages, ReasoningReplay::CurrentTurn).unwrap();
+        assert_eq!(reasoning_ids(&current), vec!["new-gw"]);
+        let all = responses_input_with(&messages, ReasoningReplay::All).unwrap();
+        assert_eq!(reasoning_ids(&all), vec!["old-gw", "old-native", "new-gw"]);
+    }
+
+    #[test]
+    fn only_reasoning_client_errors_trigger_full_replay() {
+        let error = |text: &str| Error::Provider(text.into());
+        assert!(is_reasoning_replay_error(&error(
+            "OpenAI Responses 400 Bad Request: invalid thinking signature"
+        )));
+        assert!(!is_reasoning_replay_error(&error(
+            "OpenAI Responses 500 Internal Server Error: reasoning failed"
+        )));
+        assert!(!is_reasoning_replay_error(&error(
+            "OpenAI Responses 400 Bad Request: max_tokens too large"
+        )));
+    }
+
+    #[test]
+    fn remembered_conversations_replay_everything() {
+        remember_full_replay("conv-full-replay-test");
+        assert_eq!(
+            effective_replay("conv-full-replay-test"),
+            ReasoningReplay::All
+        );
+    }
+
+    #[test]
+    fn request_context_does_not_start_a_new_turn() {
+        let messages = [
+            user("u1"),
+            assistant("gw", "magpie-claude1:AAAA"),
+            user("request-context:2"),
+        ];
+        let auto = responses_input_with(&messages, ReasoningReplay::Auto).unwrap();
+        assert_eq!(reasoning_ids(&auto), vec!["gw"]);
     }
 }

@@ -1039,6 +1039,7 @@ fn context_usage_snapshot(tokens: u64) -> Usage {
         cache_write_tokens: Some(0),
         reasoning_tokens: Some(0),
         sanitized: false,
+        trust: Default::default(),
     }
 }
 

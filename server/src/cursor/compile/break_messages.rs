@@ -10,7 +10,7 @@ use crate::{
         protocol::proto::agent::v1 as pb,
         services::blob_sync::BlobSynchronizer,
     },
-    model::{CanonicalMessage, MessageContent, Origin, Role},
+    model::{CanonicalMessage, ContentPart, MessageContent, Origin, Role},
     store::BlobId,
     Error, Result,
 };
@@ -242,24 +242,165 @@ pub(super) fn compile_request_context(
     if text.is_empty() {
         return None;
     }
-    let message = CanonicalMessage::text(
+    let text = context_update(history, text)?;
+    Some(CanonicalMessage::text(
         format!("request-context:{event_id}"),
         Role::User,
         Origin::Prompt,
         text,
-    );
-    should_project_request_context(history, &message).then_some(message)
+    ))
 }
 
-fn should_project_request_context(
-    history: &[CanonicalMessage],
-    current: &CanonicalMessage,
-) -> bool {
-    history
+const UPDATE_OPEN: &str = "<context_update>";
+
+/// Text to append for a new request context, or `None` when nothing changed.
+///
+/// The first context is sent whole. Later ones are compared section by
+/// section against the state the model has already seen (the last full copy
+/// plus any updates after it); only changed sections are appended. On Windows
+/// the MCP catalogue flips between connected and disconnected, and a full
+/// 35KB copy per flip filled the window. Comparison ignores CRLF and path
+/// separators so cosmetic differences never append anything.
+fn context_update(history: &[CanonicalMessage], text: &str) -> Option<String> {
+    let current = context_sections(text);
+    let Some(seen) = seen_context(history) else {
+        return Some(text.to_string());
+    };
+    let mut changed = Vec::new();
+    for (name, body) in &current {
+        let same = seen.iter().any(|(seen_name, seen_body)| {
+            seen_name == name && normalized(seen_body) == normalized(body)
+        });
+        if !same {
+            changed.push(body.as_str());
+        }
+    }
+    let removed = seen
         .iter()
-        .rev()
-        .find(|message| message.message_id.starts_with("request-context:"))
-        .is_none_or(|previous| previous.content != current.content)
+        .filter(|(name, _)| !name.is_empty() && !current.iter().any(|(current, _)| current == name))
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    if changed.is_empty() && removed.is_empty() {
+        return None;
+    }
+    // Unstructured text or a wholesale change: a fresh full copy is clearer.
+    if current.iter().any(|(name, _)| name.is_empty()) || changed.len() == current.len() {
+        return Some(text.to_string());
+    }
+    let mut update = format!(
+        "{UPDATE_OPEN}\nThese sections replace their earlier versions; every other section is unchanged.\n"
+    );
+    for body in changed {
+        update.push_str(body);
+        update.push('\n');
+    }
+    if !removed.is_empty() {
+        update.push_str(&format!(
+            "<removed_sections>{}</removed_sections>\n",
+            removed.join(", ")
+        ));
+    }
+    update.push_str("</context_update>");
+    Some(update)
+}
+
+/// Replays stored request contexts into the sections the model has seen.
+fn seen_context(history: &[CanonicalMessage]) -> Option<Vec<(String, String)>> {
+    let mut seen: Option<Vec<(String, String)>> = None;
+    for message in history
+        .iter()
+        .filter(|message| message.message_id.starts_with("request-context:"))
+    {
+        let text = message_text(message);
+        match text.strip_prefix(UPDATE_OPEN) {
+            Some(update) => {
+                let state = seen.get_or_insert_with(Vec::new);
+                let update = update.strip_suffix("</context_update>").unwrap_or(update);
+                // Skip the one-line explanation that precedes the sections.
+                let update = update
+                    .trim_start()
+                    .split_once('\n')
+                    .map_or("", |(_, sections)| sections);
+                for (name, body) in context_sections(update) {
+                    if name == "removed_sections" {
+                        let inner = body
+                            .trim_start_matches("<removed_sections>")
+                            .trim_end_matches("</removed_sections>");
+                        let gone = inner.split(", ").collect::<Vec<_>>();
+                        state.retain(|(name, _)| !gone.contains(&name.as_str()));
+                    } else if !name.is_empty() {
+                        match state.iter_mut().find(|(seen, _)| *seen == name) {
+                            Some(entry) => entry.1 = body,
+                            None => state.push((name, body)),
+                        }
+                    }
+                }
+            }
+            None => seen = Some(context_sections(&text)),
+        }
+    }
+    seen
+}
+
+fn message_text(message: &CanonicalMessage) -> String {
+    match &message.content {
+        MessageContent::Parts { parts } => parts
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect(),
+        _ => String::new(),
+    }
+}
+
+/// Splits context text into top-level `<tag>...</tag>` blocks. Text outside
+/// any block is kept under an empty name.
+fn context_sections(text: &str) -> Vec<(String, String)> {
+    let mut sections = Vec::new();
+    let mut rest = text;
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.is_empty() {
+            break;
+        }
+        let name = trimmed
+            .strip_prefix('<')
+            .and_then(|tail| tail.split(|c: char| c == '>' || c.is_whitespace()).next())
+            .filter(|name| !name.is_empty() && !name.starts_with('/'));
+        let closed = name.and_then(|name| {
+            let close = format!("</{name}>");
+            trimmed.find(&close).map(|end| (name, end + close.len()))
+        });
+        match closed {
+            Some((name, end)) => {
+                sections.push((name.to_string(), trimmed[..end].to_string()));
+                rest = &trimmed[end..];
+            }
+            None => {
+                sections.push((String::new(), trimmed.to_string()));
+                break;
+            }
+        }
+    }
+    sections
+}
+
+/// Ignores CRLF, path separators and Windows drive-letter case (`C:/` vs `c:/`).
+fn normalized(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\\', "/");
+    let mut chars: Vec<char> = text.chars().collect();
+    for index in 0..chars.len() {
+        let drive = chars[index].is_ascii_alphabetic()
+            && chars.get(index + 1) == Some(&':')
+            && chars.get(index + 2) == Some(&'/')
+            && (index == 0 || !chars[index - 1].is_ascii_alphanumeric());
+        if drive {
+            chars[index] = chars[index].to_ascii_lowercase();
+        }
+    }
+    chars.into_iter().collect()
 }
 
 pub async fn compile_background(
@@ -388,5 +529,66 @@ impl Time {
         Ok(Self {
             timestamp: format!("{} ({utc})", now.format("%A, %b %-d, %Y, %-I:%M %p")),
         })
+    }
+}
+
+#[cfg(test)]
+mod context_update_tests {
+    use super::*;
+
+    const FULL: &str = "<user_info>\nPath: C:\\repo\n</user_info>\n<mcp_meta_tools>\nserver a\n</mcp_meta_tools>\n<git_status>\nclean\n</git_status>";
+
+    fn stored(id: &str, text: &str) -> CanonicalMessage {
+        CanonicalMessage::text(
+            format!("request-context:{id}"),
+            Role::User,
+            Origin::Prompt,
+            text,
+        )
+    }
+
+    #[test]
+    fn first_context_is_sent_whole() {
+        assert_eq!(context_update(&[], FULL).as_deref(), Some(FULL));
+    }
+
+    #[test]
+    fn cosmetic_differences_append_nothing() {
+        let history = [stored("a", FULL)];
+        let windows = FULL.replace('\n', "\r\n").replace("C:\\repo", "C:/repo");
+        assert_eq!(context_update(&history, &windows), None);
+        let lower_drive = FULL.replace("C:\\repo", "c:\\repo");
+        assert_eq!(context_update(&history, &lower_drive), None);
+    }
+
+    #[test]
+    fn drive_letter_normalization_keeps_urls_and_words() {
+        assert_eq!(normalized("C:\\a D:/b"), "c:/a d:/b");
+        assert_eq!(normalized("https://X"), "https://X");
+    }
+
+    #[test]
+    fn a_changed_section_appends_only_that_section() {
+        let mut history = vec![stored("a", FULL)];
+        let flipped = FULL.replace("server a", "server a\nserver b");
+        let update = context_update(&history, &flipped).unwrap();
+        assert!(update.starts_with(UPDATE_OPEN));
+        assert!(update.contains("server b"));
+        assert!(!update.contains("<user_info>"));
+        assert!(!update.contains("<git_status>"));
+        history.push(stored("b", &update));
+        assert_eq!(context_update(&history, &flipped), None);
+        let back = context_update(&history, FULL).unwrap();
+        assert!(back.starts_with(UPDATE_OPEN) && !back.contains("server b"));
+    }
+
+    #[test]
+    fn removed_sections_are_listed() {
+        let history = [stored("a", FULL)];
+        let without = FULL.replace("<git_status>\nclean\n</git_status>", "");
+        let update = context_update(&history, &without).unwrap();
+        assert!(update.contains("<removed_sections>git_status</removed_sections>"));
+        let history = [stored("a", FULL), stored("b", &update)];
+        assert_eq!(context_update(&history, &without), None);
     }
 }

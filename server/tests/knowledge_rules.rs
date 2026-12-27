@@ -96,6 +96,15 @@ fn proto_request(message: &impl Message) -> Request<Body> {
         .unwrap()
 }
 
+/// Don't use the real Cursor upstream: a reachable endpoint (e.g. a local
+/// bridge intercepting Cursor traffic) promotes local ids and breaks the offline path.
+fn unreachable_upstream(store: cursor_server::store::Store) -> CursorProxy {
+    CursorProxy::with_upstream(
+        cursor_server::network::NetworkClients::new(store),
+        "http://127.0.0.1:9",
+    )
+}
+
 async fn decode<M: Message + Default>(response: Response<Body>) -> M {
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
     M::decode(body.as_ref()).unwrap()
@@ -106,7 +115,7 @@ async fn decode<M: Message + Default>(response: Response<Body>) -> M {
 #[tokio::test]
 async fn offline_crud_round_trip_persists_markdown() {
     let (_store_dir, store) = fixtures::temp_store().await;
-    let upstream = CursorProxy::cursor(cursor_server::network::NetworkClients::new(store));
+    let upstream = unreachable_upstream(store);
     let rules_dir = tempfile::tempdir().unwrap();
     let rules_root = rules_dir.path().join("rules");
     let service = KnowledgeService::with_root(rules_root.clone()).unwrap();
@@ -196,7 +205,7 @@ async fn offline_crud_round_trip_persists_markdown() {
 #[tokio::test]
 async fn updating_missing_rule_reports_failure() {
     let (_store_dir, store) = fixtures::temp_store().await;
-    let upstream = CursorProxy::cursor(cursor_server::network::NetworkClients::new(store));
+    let upstream = unreachable_upstream(store);
     let rules_dir = tempfile::tempdir().unwrap();
     let service = KnowledgeService::with_root(rules_dir.path().join("rules")).unwrap();
 

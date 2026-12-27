@@ -155,7 +155,8 @@ impl Store {
                 .execute(&mut *transaction)
                 .await?;
         }
-        sqlx::query("UPDATE llm_calls SET request_bytes = ? WHERE call_id = ?")
+        sqlx::query("UPDATE llm_calls SET request_bytes = ?, wire_bytes = ? WHERE call_id = ?")
+            .bind(byte_count)
             .bind(byte_count)
             .bind(call_id)
             .execute(&mut *transaction)
@@ -269,7 +270,7 @@ impl Store {
     pub async fn record_llm_usage(&self, call_id: &str, usage: Usage) -> Result<()> {
         let usage_json = serde_json::to_string(&usage)?;
         let _write = self.writes.lock().await;
-        sqlx::query("UPDATE llm_calls SET input_tokens = ?, output_tokens = ?, total_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?, reasoning_tokens = ?, sanitized_usage = ?, usage_json = ? WHERE call_id = ?")
+        sqlx::query("UPDATE llm_calls SET input_tokens = ?, output_tokens = ?, total_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?, reasoning_tokens = ?, sanitized_usage = ?, usage_trust = ?, usage_json = ?, reported_usage_json = ? WHERE call_id = ?")
             .bind(as_i64(usage.input_tokens))
             .bind(as_i64(usage.output_tokens))
             .bind(as_i64(usage.total_tokens))
@@ -277,7 +278,9 @@ impl Store {
             .bind(as_i64(usage.cache_write_tokens))
             .bind(as_i64(usage.reasoning_tokens))
             .bind(i64::from(usage.sanitized))
-            .bind(usage_json)
+            .bind(usage.trust.as_str())
+            .bind(&usage_json)
+            .bind(&usage_json)
             .bind(call_id)
             .execute(&self.pool)
             .await?;
@@ -551,16 +554,19 @@ mod tests {
                 Usage {
                     input_tokens: Some(10),
                     sanitized: true,
+                    trust: crate::model::UsageTrust::Implausible,
                     ..Default::default()
                 },
             )
             .await
             .unwrap();
-        let flag: i64 =
-            sqlx::query_scalar("SELECT sanitized_usage FROM llm_calls WHERE call_id = 'sanitized'")
-                .fetch_one(&store.pool)
-                .await
-                .unwrap();
+        let (flag, trust): (i64, Option<String>) = sqlx::query_as(
+            "SELECT sanitized_usage, usage_trust FROM llm_calls WHERE call_id = 'sanitized'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
         assert_eq!(flag, 1);
+        assert_eq!(trust.as_deref(), Some("implausible"));
     }
 }

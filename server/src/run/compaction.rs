@@ -3,9 +3,10 @@
 use std::collections::HashSet;
 
 use crate::model::{
-    estimate_context_tokens, estimate_projected_messages_tokens, estimate_text_tokens,
-    is_projected_request_context, is_request_context, CanonicalMessage, ConversationId, ModelSpec,
-    PreparedRun, ProjectedContent, ProjectedMessage, PromptSpec, Role, RunAction, RunId, Usage,
+    calibrated, estimate_context_tokens, estimate_projected_messages_tokens, estimate_text_tokens,
+    is_projected_request_context, is_request_context, record_calibration, CanonicalMessage,
+    ConversationId, ModelSpec, PreparedRun, ProjectedContent, ProjectedMessage, PromptSpec, Role,
+    RunAction, RunId, Usage,
 };
 
 const FALLBACK_CHARS: usize = 12_000;
@@ -28,12 +29,26 @@ pub(super) fn context_budget(context_window: u64) -> u64 {
     context_window.saturating_sub(context_window / CONTEXT_RESERVE_DIVISOR)
 }
 
+/// Opt-in cost budget: when `CURSOR_BYOK_CONTEXT_BUDGET_TOKENS` is a positive
+/// integer, compaction also triggers once the prompt passes that many tokens,
+/// because every call bills the whole prompt. Unset, invalid, or `0` leaves
+/// only the window threshold.
+const COST_BUDGET_ENV: &str = "CURSOR_BYOK_CONTEXT_BUDGET_TOKENS";
+
+fn cost_budget() -> Option<u64> {
+    std::env::var(COST_BUDGET_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+}
+
 pub(super) fn input_budget(prepared: &PreparedRun) -> Option<u64> {
-    prepared
+    let window = prepared
         .model
         .context_window_tokens
         .filter(|window| *window > 0)
-        .map(context_budget)
+        .map(context_budget)?;
+    Some(cost_budget().map_or(window, |cost| window.min(cost)))
 }
 
 pub(super) struct ContextUsageAnchor {
@@ -54,15 +69,26 @@ impl ContextUsageAnchor {
         if prepared.action == RunAction::Compact || prepared.conversation_id.as_str().is_empty() {
             return None;
         }
+        // Untrusted usage keeps the provider's raw numbers for the record but
+        // must not anchor the gauge; the local estimate is used instead.
+        if usage.sanitized {
+            return None;
+        }
         let reported = usage.context_input_tokens?;
         // A provider count far above the local prefix estimate is the same
         // inflation sanitize_usage tolerates below the byte ceiling, and one
         // such value would trigger premature compaction on every later turn.
         let local = estimate_context_tokens(&prepared.prompt, prefix);
+        let model_id = prepared.model.model_id.as_str();
         let context_input_tokens = if local == 0 {
             reported
         } else {
-            reported.min(local.saturating_mul(3) / 2)
+            // Cap against the calibrated estimate before learning from this
+            // sample, so one inflated report cannot both anchor and calibrate.
+            let cap = calibrated(model_id, local).saturating_mul(7) / 5;
+            let capped = reported.min(cap.max(local.saturating_mul(3) / 2));
+            record_calibration(model_id, capped, local);
+            capped
         };
         Some(Self {
             context_input_tokens,
@@ -214,13 +240,17 @@ pub(super) fn estimated_tokens(
     anchor
         .filter(|anchor| anchor.matches(prepared, projected_messages))
         .map(|anchor| {
-            anchor
-                .context_input_tokens
-                .saturating_add(estimate_projected_messages_tokens(
-                    &projected_messages[anchor.prefix.len()..],
-                ))
+            anchor.context_input_tokens.saturating_add(calibrated(
+                &prepared.model.model_id,
+                estimate_projected_messages_tokens(&projected_messages[anchor.prefix.len()..]),
+            ))
         })
-        .unwrap_or_else(|| estimate_context_tokens(&prepared.prompt, projected_messages))
+        .unwrap_or_else(|| {
+            calibrated(
+                &prepared.model.model_id,
+                estimate_context_tokens(&prepared.prompt, projected_messages),
+            )
+        })
 }
 
 pub(super) fn compaction_estimate(
@@ -768,13 +798,9 @@ mod tests {
         assert!(!should_compact(&prepared, &projected, Some(&raw_anchor)));
 
         let sanitized = crate::provider::sanitize_usage(&request, reported);
-        let sanitized_anchor =
-            ContextUsageAnchor::from_usage(&prepared, &projected, sanitized).unwrap();
-        assert!(!should_compact(
-            &prepared,
-            &projected,
-            Some(&sanitized_anchor)
-        ));
+        assert!(sanitized.sanitized);
+        assert!(ContextUsageAnchor::from_usage(&prepared, &projected, sanitized).is_none());
+        assert!(!should_compact(&prepared, &projected, None));
     }
 
     #[test]

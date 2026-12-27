@@ -520,6 +520,7 @@ async fn all_protocols_preserve_cached_usage_in_streaming_and_complete_responses
         cache_write_tokens: Some(20),
         reasoning_tokens: Some(10),
         sanitized: false,
+        trust: Default::default(),
     };
     for (path, request, usage_pointer, cached_pointer, expected_input) in [
         (

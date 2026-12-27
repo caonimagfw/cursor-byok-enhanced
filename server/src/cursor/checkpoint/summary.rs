@@ -3,7 +3,7 @@ use prost::Message;
 
 use crate::{
     cursor::{checkpoint::PendingSteps, protocol::proto::agent::v1 as pb},
-    model::{estimate_context_tokens, project_messages, CanonicalMessage, PromptSpec},
+    model::{calibrated, estimate_context_tokens, project_messages, CanonicalMessage, PromptSpec},
     store::{BlobEdge, BlobId},
     Error, Result,
 };
@@ -90,7 +90,10 @@ impl CheckpointBuilder {
             instructions: self.instructions.clone(),
             tools: self.tool_definitions.clone(),
         };
-        self.record_context_tokens(Some(estimate_context_tokens(&prompt, &projected)));
+        // No provider anchor exists right after compaction; apply the learned
+        // per-model ratio so the gauge matches what the provider will report.
+        let local = estimate_context_tokens(&prompt, &projected);
+        self.record_context_tokens(Some(calibrated(&self.model, local)));
         if let Some(details) = self.base.token_details.as_mut() {
             details.breakdown = Some(crate::cursor::services::usage::breakdown(
                 details.used_tokens,

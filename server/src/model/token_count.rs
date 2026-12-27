@@ -6,6 +6,52 @@ const TOKENS_PER_MESSAGE_OVERHEAD: u64 = 8;
 const TOKENS_PER_TOOL_CALL_OVERHEAD: u64 = 6;
 const TOKENS_PER_IMAGE: u64 = 1_024;
 
+/// Per-model ratio of trusted provider counts to the local estimate.
+///
+/// Gateways differ in what they count (some bill replayed reasoning, some do
+/// not), so a fixed weight table drifts. Each trusted call nudges the ratio
+/// with an exponential moving average; untrusted calls never touch it.
+static CALIBRATION: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, f64>>> =
+    std::sync::LazyLock::new(Default::default);
+const CALIBRATION_ALPHA: f64 = 0.2;
+/// Calibration only ever raises the estimate: a gateway that under-reports
+/// must not delay compaction past the real window.
+const CALIBRATION_MIN: f64 = 1.0;
+const CALIBRATION_MAX: f64 = 3.0;
+
+/// Tests share one process; only dedicated ids calibrate so other tests keep
+/// exact estimates regardless of run order.
+fn calibrates(model_id: &str) -> bool {
+    !cfg!(test) || model_id.starts_with("calib-")
+}
+
+pub(crate) fn record_calibration(model_id: &str, reported: u64, local: u64) {
+    if reported == 0 || local == 0 || !calibrates(model_id) {
+        return;
+    }
+    let sample = (reported as f64 / local as f64).clamp(CALIBRATION_MIN, CALIBRATION_MAX);
+    if let Ok(mut map) = CALIBRATION.lock() {
+        let ratio = map.entry(model_id.to_string()).or_insert(sample);
+        *ratio = (*ratio * (1.0 - CALIBRATION_ALPHA) + sample * CALIBRATION_ALPHA)
+            .clamp(CALIBRATION_MIN, CALIBRATION_MAX);
+    }
+}
+
+pub(crate) fn calibration_ratio(model_id: &str) -> f64 {
+    if !calibrates(model_id) {
+        return 1.0;
+    }
+    CALIBRATION
+        .lock()
+        .ok()
+        .and_then(|map| map.get(model_id).copied())
+        .unwrap_or(1.0)
+}
+
+pub(crate) fn calibrated(model_id: &str, local: u64) -> u64 {
+    (local as f64 * calibration_ratio(model_id)).round() as u64
+}
+
 pub(crate) fn estimate_context_tokens(prompt: &PromptSpec, messages: &[ProjectedMessage]) -> u64 {
     let instructions = estimate_text_tokens(&prompt.instructions);
     let tools = prompt.tools.iter().fold(0_u64, |total, tool| {
@@ -134,6 +180,18 @@ pub(crate) fn format_token_count(tokens: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn calibration_tracks_trusted_ratio_per_model() {
+        assert_eq!(super::calibrated("calib-unknown", 1_000), 1_000);
+        for _ in 0..30 {
+            super::record_calibration("calib-gateway", 1_700, 1_000);
+        }
+        let value = super::calibrated("calib-gateway", 1_000);
+        assert!((1_650..=1_750).contains(&value), "{value}");
+        super::record_calibration("calib-wild", 100_000, 10);
+        assert_eq!(super::calibrated("calib-wild", 1_000), 3_000);
+    }
+
     use super::*;
     use crate::model::{
         ProviderReplayState, Role, ToolCallContent, ToolDefinition, ToolResultContent,

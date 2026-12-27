@@ -15,10 +15,42 @@ mod usage {
         pub cache_read_tokens: Option<u64>,
         pub cache_write_tokens: Option<u64>,
         pub reasoning_tokens: Option<u64>,
-        /// Set when the recorded counts were replaced or trimmed locally
-        /// because the provider report was implausible.
+        /// Set when the provider report is not trusted; the reported counts
+        /// are kept as-is and consumers must not anchor the gauge on them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub sanitized: bool,
+        #[serde(default, skip_serializing_if = "UsageTrust::is_unclassified")]
+        pub trust: UsageTrust,
+    }
+
+    /// How far a provider usage report can be relied on.
+    #[derive(
+        Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord,
+    )]
+    #[serde(rename_all = "snake_case")]
+    pub enum UsageTrust {
+        #[default]
+        Unclassified,
+        Trusted,
+        Missing,
+        Inconsistent,
+        Implausible,
+    }
+
+    impl UsageTrust {
+        pub fn is_unclassified(&self) -> bool {
+            *self == Self::Unclassified
+        }
+
+        pub fn as_str(&self) -> Option<&'static str> {
+            match self {
+                Self::Unclassified => None,
+                Self::Trusted => Some("trusted"),
+                Self::Missing => Some("missing"),
+                Self::Inconsistent => Some("inconsistent"),
+                Self::Implausible => Some("implausible"),
+            }
+        }
     }
 
     impl AddAssign for Usage {
@@ -31,6 +63,7 @@ mod usage {
             self.cache_write_tokens = sum(self.cache_write_tokens, rhs.cache_write_tokens);
             self.reasoning_tokens = sum(self.reasoning_tokens, rhs.reasoning_tokens);
             self.sanitized = self.sanitized || rhs.sanitized;
+            self.trust = self.trust.max(rhs.trust);
         }
     }
 

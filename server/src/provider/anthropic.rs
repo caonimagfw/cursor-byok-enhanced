@@ -516,6 +516,7 @@ pub(crate) fn anthropic_usage(value: &Value) -> Usage {
         cache_write_tokens,
         reasoning_tokens: None,
         sanitized: false,
+        trust: Default::default(),
     }
 }
 

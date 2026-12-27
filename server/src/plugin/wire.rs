@@ -157,6 +157,7 @@ pub fn model_event(value: &serde_json::Value) -> Result<ModelEvent> {
                 cache_write_tokens: tokens("cacheWriteTokens"),
                 reasoning_tokens: tokens("reasoningTokens"),
                 sanitized: false,
+                trust: Default::default(),
             })
         }
         "done" => ModelEvent::Done(match required_str(value, "reason")? {
@@ -295,6 +296,7 @@ mod tests {
                 cache_write_tokens: None,
                 reasoning_tokens: None,
                 sanitized: false,
+                trust: Default::default(),
             })
         );
         assert!(model_event(&serde_json::json!({"type":"mystery"})).is_err());

@@ -127,7 +127,11 @@ fn compact_shell_fields(value: &mut Value) -> bool {
                         _ => None,
                     };
                     if let Some(limit) = limit {
-                        let next = truncate_middle(&format!("Shell {key}"), text, limit);
+                        let next = truncate_middle(
+                            &format!("Shell {key}"),
+                            &denoise_terminal(text),
+                            limit,
+                        );
                         if next != *text {
                             *text = next;
                             changed = true;
@@ -142,6 +146,55 @@ fn compact_shell_fields(value: &mut Value) -> bool {
         Value::Array(items) => items.iter_mut().any(compact_shell_fields),
         _ => false,
     }
+}
+
+/// Removes terminal noise that carries no information for the model: ANSI
+/// colour/cursor escapes and the overwritten frames of `\r` progress lines.
+/// Pure and deterministic, so replayed history stays byte-stable.
+fn denoise_terminal(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            plain.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('[') => {
+                chars.next();
+                // CSI: parameters, then one final byte in @..~.
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                // OSC: ends at BEL or ESC \.
+                while let Some(next) = chars.next() {
+                    if next == '\x07' {
+                        break;
+                    }
+                    if next == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {
+                chars.next();
+            }
+        }
+    }
+    plain
+        .split('\n')
+        .map(|line| {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            line.rsplit('\r').next().unwrap_or(line)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn compact_edit(name: &str, content: &str) -> Option<String> {
@@ -288,5 +341,12 @@ mod tests {
         })
         .to_string();
         assert_eq!(limit_tool_result_text("GetMcpTools", &content), content);
+    }
+
+    #[test]
+    fn terminal_noise_is_removed_deterministically() {
+        let raw = "\x1b[32mok\x1b[0m\r\n10%\r50%\r100%\n\x1b]0;title\x07done";
+        assert_eq!(super::denoise_terminal(raw), "ok\n100%\ndone");
+        assert_eq!(super::denoise_terminal(raw), super::denoise_terminal(raw));
     }
 }

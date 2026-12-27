@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     model::{
         estimate_context_tokens, ContentPart, ModelInvocation, ModelRequest, ProjectedContent,
-        ProjectedMessage, Usage,
+        ProjectedMessage, Usage, UsageTrust,
     },
     Result,
 };
@@ -159,84 +159,91 @@ fn apply_body_allowlist(
 ///
 /// The key is accepted by any model on OpenAI-compatible gateways; limiting it
 /// to `gpt*` left Claude and other models without a stable cache routing hint.
-fn apply_openai_prompt_cache_key(body: &mut serde_json::Value) -> Result<()> {
+/// Sets a per-conversation `prompt_cache_key` unless extra params already set one.
+///
+/// One shared key for every conversation routes all traffic to the same cache
+/// shard; past the per-key rate the provider spills requests to other shards
+/// and long sessions lose their prefix hits.
+fn apply_openai_prompt_cache_key(
+    body: &mut serde_json::Value,
+    conversation_id: &str,
+) -> Result<()> {
+    let key = if conversation_id.is_empty() {
+        "cursor-byok".to_string()
+    } else {
+        format!("cursor-byok-{}", digest_hex(conversation_id.as_bytes()))
+    };
     body.as_object_mut()
         .ok_or_else(|| crate::Error::Provider("provider request body must be an object".into()))?
-        .insert(
-            "prompt_cache_key".into(),
-            serde_json::Value::String("cursor-byok".into()),
-        );
+        .entry("prompt_cache_key")
+        .or_insert(serde_json::Value::String(key));
     Ok(())
 }
 
-/// Replaces provider usage that exceeds the request's own byte length.
+/// Lowest and highest plausible ratio of a reported prompt total to the local
+/// estimate. The estimate leaves out replayed reasoning, so the band is wide;
+/// it only catches gateways that multiply or truncate the count.
+const MIN_REPORTED_TO_ESTIMATE: f64 = 0.4;
+const MAX_REPORTED_TO_ESTIMATE: f64 = 2.5;
+/// Below this the estimate is too coarse for a ratio check.
+const RATIO_CHECK_MIN_ESTIMATE: u64 = 2_000;
+
+/// Classifies provider usage without rewriting it.
 ///
-/// A token encodes at least one byte, so a token count above the serialized
-/// request size is physically impossible. Upstream gateways have reported
-/// cache-read counts far beyond the prompt; relaying them inflates the context
-/// gauge and triggers false automatic compaction, so fall back to a local
-/// estimate while keeping the reported numbers in the warning log.
+/// The reported numbers are always kept so the record matches what the
+/// provider billed. Untrusted reports are flagged (`sanitized`, `trust`) and
+/// the gauge, compaction and hit-rate statistics skip them:
+/// - `implausible`: the prompt total exceeds the request byte length, which no
+///   tokenizer can produce;
+/// - `inconsistent`: a cache count above the prompt total, or a total far
+///   outside the local estimate;
+/// - `missing`: no prompt total reported.
 pub(crate) fn sanitize_usage(request: &ModelRequest, usage: Usage) -> Usage {
-    let Some(reported_context) = usage.context_input_tokens else {
-        return usage;
-    };
-    let Ok(serialized) = serde_json::to_vec(request) else {
-        return usage;
-    };
-    let request_bytes = serialized.len() as u64;
-    if reported_context <= request_bytes {
-        return sanitize_cache_fields(usage, reported_context);
-    }
-    let estimate = estimate_context_tokens(&request.prompt, &request.history);
-    tracing::warn!(
-        reported_input_tokens = ?usage.input_tokens,
-        reported_context_tokens = reported_context,
-        reported_cache_read_tokens = ?usage.cache_read_tokens,
-        reported_cache_write_tokens = ?usage.cache_write_tokens,
-        request_bytes,
-        estimated_tokens = estimate,
-        "ignoring implausible provider usage"
-    );
-    let output_tokens = usage.output_tokens;
+    let trust = classify_usage(request, &usage);
     Usage {
-        input_tokens: Some(estimate),
-        context_input_tokens: Some(estimate),
-        output_tokens,
-        total_tokens: Some(estimate.saturating_add(output_tokens.unwrap_or_default())),
-        cache_read_tokens: None,
-        cache_write_tokens: None,
-        reasoning_tokens: usage.reasoning_tokens,
-        sanitized: true,
+        sanitized: !matches!(trust, UsageTrust::Trusted | UsageTrust::Missing),
+        trust,
+        ..usage
     }
 }
 
-/// Clears a cache count that exceeds the prompt total it is part of.
-///
-/// Every reporting convention (OpenAI `prompt_tokens` with `cached_tokens`,
-/// Anthropic `context_input_tokens = input + cache read + cache write`) reports
-/// a cache count inside the prompt total, so a larger one is impossible. Clear
-/// only the offending field: the prompt total itself stays trustworthy.
-fn sanitize_cache_fields(mut usage: Usage, reported_context: u64) -> Usage {
-    let exceeds = |value: Option<u64>| value.is_some_and(|tokens| tokens > reported_context);
-    if exceeds(usage.cache_read_tokens) {
+fn classify_usage(request: &ModelRequest, usage: &Usage) -> UsageTrust {
+    let Some(reported) = usage.context_input_tokens else {
+        return UsageTrust::Missing;
+    };
+    let request_bytes = serde_json::to_vec(request)
+        .map(|bytes| bytes.len() as u64)
+        .unwrap_or(u64::MAX);
+    let estimate = estimate_context_tokens(&request.prompt, &request.history);
+    let warn = |reason: &str| {
         tracing::warn!(
+            reason,
+            reported_input_tokens = ?usage.input_tokens,
+            reported_context_tokens = reported,
             reported_cache_read_tokens = ?usage.cache_read_tokens,
-            reported_context_tokens = reported_context,
-            "ignoring cache read count above the prompt total"
-        );
-        usage.cache_read_tokens = None;
-        usage.sanitized = true;
-    }
-    if exceeds(usage.cache_write_tokens) {
-        tracing::warn!(
             reported_cache_write_tokens = ?usage.cache_write_tokens,
-            reported_context_tokens = reported_context,
-            "ignoring cache write count above the prompt total"
+            request_bytes,
+            estimated_tokens = estimate,
+            "provider usage marked untrusted"
         );
-        usage.cache_write_tokens = None;
-        usage.sanitized = true;
+    };
+    if reported > request_bytes {
+        warn("prompt total above request bytes");
+        return UsageTrust::Implausible;
     }
-    usage
+    let exceeds = |value: Option<u64>| value.is_some_and(|tokens| tokens > reported);
+    if exceeds(usage.cache_read_tokens) || exceeds(usage.cache_write_tokens) {
+        warn("cache count above prompt total");
+        return UsageTrust::Inconsistent;
+    }
+    if estimate >= RATIO_CHECK_MIN_ESTIMATE {
+        let ratio = reported as f64 / estimate as f64;
+        if !(MIN_REPORTED_TO_ESTIMATE..=MAX_REPORTED_TO_ESTIMATE).contains(&ratio) {
+            warn("prompt total far from local estimate");
+            return UsageTrust::Inconsistent;
+        }
+    }
+    UsageTrust::Trusted
 }
 
 /// Digests of the parts a provider prompt cache keys on. Comparing them across
@@ -412,12 +419,22 @@ mod tests {
             cache_write_tokens: Some(4),
             reasoning_tokens: None,
             sanitized: false,
+            trust: Default::default(),
         };
-        assert_eq!(sanitize_usage(&request, usage), usage);
+        let classified = sanitize_usage(&request, usage);
+        assert_eq!(classified.trust, UsageTrust::Trusted);
+        assert!(!classified.sanitized);
+        assert_eq!(
+            Usage {
+                trust: UsageTrust::Unclassified,
+                ..classified
+            },
+            usage
+        );
     }
 
     #[test]
-    fn implausible_fable_usage_is_replaced_with_local_estimate() {
+    fn implausible_fable_usage_is_kept_and_marked_untrusted() {
         let request = fingerprint_request(&"x".repeat(70_000));
         let serialized_bytes = serde_json::to_vec(&request).unwrap().len() as u64;
         let estimated = estimate_context_tokens(&request.prompt, &request.history);
@@ -430,6 +447,7 @@ mod tests {
             cache_write_tokens: Some(21_307),
             reasoning_tokens: None,
             sanitized: false,
+            trust: Default::default(),
         };
         assert!(
             164_349 > serialized_bytes,
@@ -438,18 +456,19 @@ mod tests {
 
         let sanitized = sanitize_usage(&request, reported);
 
-        assert_eq!(sanitized.input_tokens, Some(estimated));
-        assert_eq!(sanitized.context_input_tokens, Some(estimated));
         assert!(estimated < 164_349);
-        assert_eq!(sanitized.cache_read_tokens, None);
-        assert_eq!(sanitized.cache_write_tokens, None);
+        assert_eq!(sanitized.input_tokens, Some(164_349));
+        assert_eq!(sanitized.context_input_tokens, Some(164_349));
+        assert_eq!(sanitized.cache_read_tokens, Some(131_182));
+        assert_eq!(sanitized.cache_write_tokens, Some(21_307));
         assert_eq!(sanitized.output_tokens, Some(97));
-        assert_eq!(sanitized.total_tokens, Some(estimated + 97));
+        assert_eq!(sanitized.total_tokens, Some(164_446));
         assert!(sanitized.sanitized);
+        assert_eq!(sanitized.trust, UsageTrust::Implausible);
     }
 
     #[test]
-    fn cache_counts_above_the_prompt_total_are_cleared_individually() {
+    fn cache_counts_above_the_prompt_total_are_kept_and_marked_inconsistent() {
         let request = fingerprint_request("catalogue");
         let usage = Usage {
             input_tokens: Some(100),
@@ -460,6 +479,7 @@ mod tests {
             cache_write_tokens: Some(40),
             reasoning_tokens: None,
             sanitized: false,
+            trust: Default::default(),
         };
 
         let read_over = sanitize_usage(
@@ -469,10 +489,10 @@ mod tests {
                 ..usage
             },
         );
-        assert_eq!(read_over.cache_read_tokens, None);
-        assert_eq!(read_over.cache_write_tokens, Some(40));
+        assert_eq!(read_over.cache_read_tokens, Some(101));
         assert_eq!(read_over.context_input_tokens, Some(100));
         assert!(read_over.sanitized);
+        assert_eq!(read_over.trust, UsageTrust::Inconsistent);
 
         let write_over = sanitize_usage(
             &request,
@@ -481,16 +501,61 @@ mod tests {
                 ..usage
             },
         );
-        assert_eq!(write_over.cache_read_tokens, Some(20));
-        assert_eq!(write_over.cache_write_tokens, None);
-        assert_eq!(write_over.input_tokens, Some(100));
+        assert_eq!(write_over.cache_write_tokens, Some(101));
         assert!(write_over.sanitized);
+        assert_eq!(write_over.trust, UsageTrust::Inconsistent);
+    }
+
+    #[test]
+    fn a_total_far_above_the_local_estimate_is_inconsistent() {
+        let request = fingerprint_request(&"word ".repeat(4_000));
+        let estimate = estimate_context_tokens(&request.prompt, &request.history);
+        assert!(estimate >= RATIO_CHECK_MIN_ESTIMATE);
+        let bytes = serde_json::to_vec(&request).unwrap().len() as u64;
+        let inflated = (estimate * 3).min(bytes);
+        assert!(inflated as f64 > estimate as f64 * MAX_REPORTED_TO_ESTIMATE);
+        let usage = Usage {
+            context_input_tokens: Some(inflated),
+            ..Default::default()
+        };
+        assert_eq!(
+            sanitize_usage(&request, usage).trust,
+            UsageTrust::Inconsistent
+        );
+        let close = Usage {
+            context_input_tokens: Some(estimate),
+            ..Default::default()
+        };
+        assert_eq!(sanitize_usage(&request, close).trust, UsageTrust::Trusted);
+    }
+
+    #[test]
+    fn missing_usage_is_not_flagged_as_sanitized() {
+        let request = fingerprint_request("catalogue");
+        let usage = sanitize_usage(&request, Usage::default());
+        assert_eq!(usage.trust, UsageTrust::Missing);
+        assert!(!usage.sanitized);
     }
 
     #[test]
     fn openai_cache_key_is_applied_to_non_gpt_models() {
         let mut body = serde_json::json!({"model": "claude-fable-5-1"});
-        apply_openai_prompt_cache_key(&mut body).unwrap();
+        apply_openai_prompt_cache_key(&mut body, "").unwrap();
         assert_eq!(body["prompt_cache_key"], "cursor-byok");
+    }
+
+    #[test]
+    fn openai_cache_key_is_per_conversation_and_respects_extra_params() {
+        let mut a = serde_json::json!({});
+        let mut b = serde_json::json!({});
+        apply_openai_prompt_cache_key(&mut a, "conv-a").unwrap();
+        apply_openai_prompt_cache_key(&mut b, "conv-b").unwrap();
+        assert_ne!(a["prompt_cache_key"], b["prompt_cache_key"]);
+        let mut again = serde_json::json!({});
+        apply_openai_prompt_cache_key(&mut again, "conv-a").unwrap();
+        assert_eq!(a["prompt_cache_key"], again["prompt_cache_key"]);
+        let mut custom = serde_json::json!({"prompt_cache_key": "mine"});
+        apply_openai_prompt_cache_key(&mut custom, "conv-a").unwrap();
+        assert_eq!(custom["prompt_cache_key"], "mine");
     }
 }

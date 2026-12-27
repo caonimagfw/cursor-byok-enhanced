@@ -64,7 +64,7 @@ impl Provider for OpenAiChatProvider {
         let config = self.config.clone();
         let recorder = self.recorder.clone();
         Box::pin(try_stream! {
-            let ModelInvocation { call_id, request, .. } = invocation;
+            let ModelInvocation { call_id, request, conversation_id, .. } = invocation;
             tracing::debug!(
                 model = %request.model.model_id,
                 call_id = %call_id,
@@ -86,7 +86,7 @@ impl Provider for OpenAiChatProvider {
             }
             apply_model(&mut body, &request.model, config.max_output_tokens)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
-            apply_openai_prompt_cache_key(&mut body)?;
+            apply_openai_prompt_cache_key(&mut body, &conversation_id)?;
             apply_body_allowlist(&mut body, config.allowed_body_fields.as_ref())?;
             let request_headers = recorded_headers(&config, &[("content-type", "application/json")]);
             if let Some(recorder) = &recorder {
@@ -440,6 +440,7 @@ pub(crate) fn openai_usage(value: &Value) -> Usage {
             .pointer("/completion_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64),
         sanitized: false,
+        trust: Default::default(),
     }
 }
 

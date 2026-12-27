@@ -417,7 +417,9 @@ impl ConversationOutput {
                             if let Some(output_tokens) = usage.output_tokens {
                                 self.handle.emit(&events::token_delta(output_tokens))?;
                             }
-                            context_tokens = usage.context_input_tokens;
+                            if !usage.sanitized {
+                                context_tokens = usage.context_input_tokens;
+                            }
                         }
                     }
                     RunEvent::Usage(usage) => {
@@ -426,7 +428,8 @@ impl ConversationOutput {
                                 self.handle.emit(&events::token_delta(output_tokens))?;
                             }
                         }
-                        if !self.context.compacting {
+                        // Untrusted usage keeps the last trusted gauge value.
+                        if !self.context.compacting && !usage.sanitized {
                             context_tokens = usage.context_input_tokens;
                         }
                         match &mut turn_usage {
