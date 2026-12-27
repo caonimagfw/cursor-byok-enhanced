@@ -15,6 +15,10 @@ mod usage {
         pub cache_read_tokens: Option<u64>,
         pub cache_write_tokens: Option<u64>,
         pub reasoning_tokens: Option<u64>,
+        /// Set when the recorded counts were replaced or trimmed locally
+        /// because the provider report was implausible.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub sanitized: bool,
     }
 
     impl AddAssign for Usage {
@@ -26,6 +30,7 @@ mod usage {
             self.cache_read_tokens = sum(self.cache_read_tokens, rhs.cache_read_tokens);
             self.cache_write_tokens = sum(self.cache_write_tokens, rhs.cache_write_tokens);
             self.reasoning_tokens = sum(self.reasoning_tokens, rhs.reasoning_tokens);
+            self.sanitized = self.sanitized || rhs.sanitized;
         }
     }
 

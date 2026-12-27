@@ -23,6 +23,19 @@ use crate::{
     Result,
 };
 
+/// Reads a cache count relayed either in the OpenAI details object or as a
+/// top-level Anthropic-style field some gateways forward verbatim.
+pub(crate) fn relayed_cache_tokens(
+    value: &serde_json::Value,
+    pointer: &str,
+    field: &str,
+) -> Option<u64> {
+    value
+        .pointer(pointer)
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| value.get(field).and_then(serde_json::Value::as_u64))
+}
+
 pub use anthropic::AnthropicProvider;
 pub use event::*;
 pub use openai_chat::OpenAiChatProvider;
@@ -142,10 +155,11 @@ fn apply_body_allowlist(
     Ok(())
 }
 
-fn apply_openai_prompt_cache_key(body: &mut serde_json::Value, model_id: &str) -> Result<()> {
-    if !model_id.to_ascii_lowercase().contains("gpt") {
-        return Ok(());
-    }
+/// Tags OpenAI-style requests so gateways can route them to one prompt cache.
+///
+/// The key is accepted by any model on OpenAI-compatible gateways; limiting it
+/// to `gpt*` left Claude and other models without a stable cache routing hint.
+fn apply_openai_prompt_cache_key(body: &mut serde_json::Value) -> Result<()> {
     body.as_object_mut()
         .ok_or_else(|| crate::Error::Provider("provider request body must be an object".into()))?
         .insert(
@@ -171,7 +185,7 @@ pub(crate) fn sanitize_usage(request: &ModelRequest, usage: Usage) -> Usage {
     };
     let request_bytes = serialized.len() as u64;
     if reported_context <= request_bytes {
-        return usage;
+        return sanitize_cache_fields(usage, reported_context);
     }
     let estimate = estimate_context_tokens(&request.prompt, &request.history);
     tracing::warn!(
@@ -192,7 +206,37 @@ pub(crate) fn sanitize_usage(request: &ModelRequest, usage: Usage) -> Usage {
         cache_read_tokens: None,
         cache_write_tokens: None,
         reasoning_tokens: usage.reasoning_tokens,
+        sanitized: true,
     }
+}
+
+/// Clears a cache count that exceeds the prompt total it is part of.
+///
+/// Every reporting convention (OpenAI `prompt_tokens` with `cached_tokens`,
+/// Anthropic `context_input_tokens = input + cache read + cache write`) reports
+/// a cache count inside the prompt total, so a larger one is impossible. Clear
+/// only the offending field: the prompt total itself stays trustworthy.
+fn sanitize_cache_fields(mut usage: Usage, reported_context: u64) -> Usage {
+    let exceeds = |value: Option<u64>| value.is_some_and(|tokens| tokens > reported_context);
+    if exceeds(usage.cache_read_tokens) {
+        tracing::warn!(
+            reported_cache_read_tokens = ?usage.cache_read_tokens,
+            reported_context_tokens = reported_context,
+            "ignoring cache read count above the prompt total"
+        );
+        usage.cache_read_tokens = None;
+        usage.sanitized = true;
+    }
+    if exceeds(usage.cache_write_tokens) {
+        tracing::warn!(
+            reported_cache_write_tokens = ?usage.cache_write_tokens,
+            reported_context_tokens = reported_context,
+            "ignoring cache write count above the prompt total"
+        );
+        usage.cache_write_tokens = None;
+        usage.sanitized = true;
+    }
+    usage
 }
 
 /// Digests of the parts a provider prompt cache keys on. Comparing them across
@@ -367,6 +411,7 @@ mod tests {
             cache_read_tokens: Some(6),
             cache_write_tokens: Some(4),
             reasoning_tokens: None,
+            sanitized: false,
         };
         assert_eq!(sanitize_usage(&request, usage), usage);
     }
@@ -384,6 +429,7 @@ mod tests {
             cache_read_tokens: Some(131_182),
             cache_write_tokens: Some(21_307),
             reasoning_tokens: None,
+            sanitized: false,
         };
         assert!(
             164_349 > serialized_bytes,
@@ -399,5 +445,52 @@ mod tests {
         assert_eq!(sanitized.cache_write_tokens, None);
         assert_eq!(sanitized.output_tokens, Some(97));
         assert_eq!(sanitized.total_tokens, Some(estimated + 97));
+        assert!(sanitized.sanitized);
+    }
+
+    #[test]
+    fn cache_counts_above_the_prompt_total_are_cleared_individually() {
+        let request = fingerprint_request("catalogue");
+        let usage = Usage {
+            input_tokens: Some(100),
+            context_input_tokens: Some(100),
+            output_tokens: Some(5),
+            total_tokens: Some(105),
+            cache_read_tokens: Some(20),
+            cache_write_tokens: Some(40),
+            reasoning_tokens: None,
+            sanitized: false,
+        };
+
+        let read_over = sanitize_usage(
+            &request,
+            Usage {
+                cache_read_tokens: Some(101),
+                ..usage
+            },
+        );
+        assert_eq!(read_over.cache_read_tokens, None);
+        assert_eq!(read_over.cache_write_tokens, Some(40));
+        assert_eq!(read_over.context_input_tokens, Some(100));
+        assert!(read_over.sanitized);
+
+        let write_over = sanitize_usage(
+            &request,
+            Usage {
+                cache_write_tokens: Some(101),
+                ..usage
+            },
+        );
+        assert_eq!(write_over.cache_read_tokens, Some(20));
+        assert_eq!(write_over.cache_write_tokens, None);
+        assert_eq!(write_over.input_tokens, Some(100));
+        assert!(write_over.sanitized);
+    }
+
+    #[test]
+    fn openai_cache_key_is_applied_to_non_gpt_models() {
+        let mut body = serde_json::json!({"model": "claude-fable-5-1"});
+        apply_openai_prompt_cache_key(&mut body).unwrap();
+        assert_eq!(body["prompt_cache_key"], "cursor-byok");
     }
 }

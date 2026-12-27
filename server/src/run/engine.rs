@@ -221,7 +221,11 @@ impl RunEngine {
                 .flatten();
             let stale_context_over_budget = compaction_estimate.is_none()
                 && compaction_due
-                && super::compaction::stale_request_context_over_budget(prepared, &history);
+                && super::compaction::stale_request_context_over_budget(
+                    prepared,
+                    &history,
+                    &generated_request_context_ids(&messages),
+                );
             if compaction_estimate.is_some() || stale_context_over_budget {
                 let estimated_tokens = compaction_estimate.unwrap_or_else(|| {
                     super::compaction::estimated_tokens(
@@ -1034,6 +1038,7 @@ fn context_usage_snapshot(tokens: u64) -> Usage {
         cache_read_tokens: Some(0),
         cache_write_tokens: Some(0),
         reasoning_tokens: Some(0),
+        sanitized: false,
     }
 }
 
@@ -1053,6 +1058,14 @@ fn accumulate_usage(total: &mut Option<Usage>, usage: Usage) {
         Some(total) => *total += usage,
         None => *total = Some(usage),
     }
+}
+
+fn generated_request_context_ids(messages: &[CanonicalMessage]) -> HashSet<&str> {
+    messages
+        .iter()
+        .filter(|message| crate::model::is_request_context(message))
+        .map(|message| message.message_id.as_str())
+        .collect()
 }
 
 pub(super) async fn wait_for_state_ready(

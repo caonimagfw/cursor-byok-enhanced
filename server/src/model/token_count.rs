@@ -82,14 +82,32 @@ fn estimate_json_tokens(value: &impl serde::Serialize) -> u64 {
         .unwrap_or_default()
 }
 
+/// Approximate tokens per UTF-16 unit: ASCII packs about four units per token,
+/// CJK and other non-ASCII scripts about two units per token.
+///
+/// Shares the weights of the Cursor usage breakdown so both local estimates
+/// agree; chars/4 undercounted CJK prompts about fourfold and delayed compaction.
+const ASCII_TOKEN_UNITS: u64 = 273;
+const NON_ASCII_TOKEN_UNITS: u64 = 550;
+const TOKEN_UNIT_SCALE: u64 = 1_000;
+
 pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
     let text = text.trim();
     if text.is_empty() {
         return 0;
     }
-    let characters = text.chars().count() as u64;
-    characters
-        .div_ceil(4)
+    let mut units = 0_u64;
+    for character in text.chars() {
+        let width = character.len_utf16() as u64;
+        let weight = if character.is_ascii() {
+            ASCII_TOKEN_UNITS
+        } else {
+            NON_ASCII_TOKEN_UNITS
+        };
+        units = units.saturating_add(width.saturating_mul(weight));
+    }
+    units
+        .div_ceil(TOKEN_UNIT_SCALE)
         .saturating_add(text.bytes().filter(|byte| *byte == b'\n').count() as u64)
         .max(1)
 }
@@ -244,5 +262,14 @@ mod tests {
             estimate_projected_messages_tokens(&[without_replay]),
             estimate_projected_messages_tokens(&[with_replay])
         );
+    }
+
+    #[test]
+    fn cjk_text_estimates_closer_to_one_token_per_character() {
+        let ascii = "x".repeat(40_000);
+        let cjk = "汉".repeat(10_000);
+
+        assert_eq!(estimate_text_tokens(&ascii), 10_920);
+        assert_eq!(estimate_text_tokens(&cjk), 5_500);
     }
 }

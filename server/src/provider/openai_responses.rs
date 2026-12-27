@@ -83,7 +83,7 @@ impl Provider for OpenAiResponsesProvider {
             }
             apply_model(&mut body, &request.model, config.max_output_tokens)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
-            apply_openai_prompt_cache_key(&mut body, &request.model.model_id)?;
+            apply_openai_prompt_cache_key(&mut body)?;
             apply_body_allowlist(&mut body, config.allowed_body_fields.as_ref())?;
             let request_headers = recorded_headers(&config, &[("content-type", "application/json")]);
             if let Some(recorder) = &recorder {
@@ -529,13 +529,20 @@ pub(crate) fn responses_usage(value: &Value) -> Usage {
         context_input_tokens: input_tokens,
         output_tokens: value.get("output_tokens").and_then(Value::as_u64),
         total_tokens: value.get("total_tokens").and_then(Value::as_u64),
-        cache_read_tokens: value
-            .pointer("/input_tokens_details/cached_tokens")
-            .and_then(Value::as_u64),
-        cache_write_tokens: None,
+        cache_read_tokens: super::relayed_cache_tokens(
+            value,
+            "/input_tokens_details/cached_tokens",
+            "cache_read_input_tokens",
+        ),
+        cache_write_tokens: super::relayed_cache_tokens(
+            value,
+            "/input_tokens_details/cache_creation_tokens",
+            "cache_creation_input_tokens",
+        ),
         reasoning_tokens: value
             .pointer("/output_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64),
+        sanitized: false,
     }
 }
 

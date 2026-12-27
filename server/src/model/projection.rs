@@ -66,6 +66,21 @@ pub(crate) fn is_request_context(message: &CanonicalMessage) -> bool {
         )
 }
 
+/// The projected-history half of [`is_request_context`].
+///
+/// `ProjectedMessage` drops the origin, so a user-authored message cannot be
+/// told apart here; the role and single-text-part shape still exclude tool
+/// results and assistant turns that happen to reuse the prefix.
+pub(crate) fn is_projected_request_context(message: &ProjectedMessage) -> bool {
+    message.message_id.starts_with("request-context:")
+        && message.role == Role::User
+        && matches!(
+            &message.content,
+            ProjectedContent::Parts(parts)
+                if matches!(parts.as_slice(), [ContentPart::Text { .. }])
+        )
+}
+
 pub fn project_messages(messages: &[CanonicalMessage]) -> Result<Vec<ProjectedMessage>> {
     let mut projected = Vec::new();
     let mut index = 0;

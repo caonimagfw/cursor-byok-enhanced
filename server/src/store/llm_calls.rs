@@ -269,13 +269,14 @@ impl Store {
     pub async fn record_llm_usage(&self, call_id: &str, usage: Usage) -> Result<()> {
         let usage_json = serde_json::to_string(&usage)?;
         let _write = self.writes.lock().await;
-        sqlx::query("UPDATE llm_calls SET input_tokens = ?, output_tokens = ?, total_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?, reasoning_tokens = ?, usage_json = ? WHERE call_id = ?")
+        sqlx::query("UPDATE llm_calls SET input_tokens = ?, output_tokens = ?, total_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?, reasoning_tokens = ?, sanitized_usage = ?, usage_json = ? WHERE call_id = ?")
             .bind(as_i64(usage.input_tokens))
             .bind(as_i64(usage.output_tokens))
             .bind(as_i64(usage.total_tokens))
             .bind(as_i64(usage.cache_read_tokens))
             .bind(as_i64(usage.cache_write_tokens))
             .bind(as_i64(usage.reasoning_tokens))
+            .bind(i64::from(usage.sanitized))
             .bind(usage_json)
             .bind(call_id)
             .execute(&self.pool)
@@ -518,5 +519,48 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn sanitized_usage_flag_is_persisted_with_the_usage_row() {
+        let store = Store::connect_lite().await.unwrap();
+        store
+            .start_llm_call(&NewLlmCall {
+                call_id: "sanitized".into(),
+                run_id: "run".into(),
+                conversation_id: "conversation".into(),
+                provider_call_index: 0,
+                model_hash: "model".into(),
+                provider_type: ProviderType::OpenAiChat,
+                provider_url: "http://127.0.0.1".into(),
+                request_type: ProviderType::OpenAiChat,
+                request_url: "http://127.0.0.1".into(),
+                model_id: "gpt-test".into(),
+                display_name: "GPT Test".into(),
+                reasoning_effort: None,
+                fast: false,
+                message_count: 1,
+                tool_count: 0,
+                detailed: false,
+            })
+            .await
+            .unwrap();
+        store
+            .record_llm_usage(
+                "sanitized",
+                Usage {
+                    input_tokens: Some(10),
+                    sanitized: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let flag: i64 =
+            sqlx::query_scalar("SELECT sanitized_usage FROM llm_calls WHERE call_id = 'sanitized'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(flag, 1);
     }
 }

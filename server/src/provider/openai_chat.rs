@@ -86,7 +86,7 @@ impl Provider for OpenAiChatProvider {
             }
             apply_model(&mut body, &request.model, config.max_output_tokens)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
-            apply_openai_prompt_cache_key(&mut body, &request.model.model_id)?;
+            apply_openai_prompt_cache_key(&mut body)?;
             apply_body_allowlist(&mut body, config.allowed_body_fields.as_ref())?;
             let request_headers = recorded_headers(&config, &[("content-type", "application/json")]);
             if let Some(recorder) = &recorder {
@@ -426,13 +426,20 @@ pub(crate) fn openai_usage(value: &Value) -> Usage {
         context_input_tokens: input_tokens,
         output_tokens: value.get("completion_tokens").and_then(Value::as_u64),
         total_tokens: value.get("total_tokens").and_then(Value::as_u64),
-        cache_read_tokens: value
-            .pointer("/prompt_tokens_details/cached_tokens")
-            .and_then(Value::as_u64),
-        cache_write_tokens: None,
+        cache_read_tokens: super::relayed_cache_tokens(
+            value,
+            "/prompt_tokens_details/cached_tokens",
+            "cache_read_input_tokens",
+        ),
+        cache_write_tokens: super::relayed_cache_tokens(
+            value,
+            "/prompt_tokens_details/cache_creation_tokens",
+            "cache_creation_input_tokens",
+        ),
         reasoning_tokens: value
             .pointer("/completion_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64),
+        sanitized: false,
     }
 }
 
@@ -465,5 +472,24 @@ mod tests {
     fn a_truncated_response_stays_truncated_even_with_tool_calls() {
         assert_eq!(map_finish("length", true), FinishReason::Length);
         assert_eq!(map_finish("length", false), FinishReason::Length);
+    }
+
+    #[test]
+    fn relayed_anthropic_cache_fields_are_read_when_openai_details_are_absent() {
+        let relayed = openai_usage(&serde_json::json!({
+            "prompt_tokens": 1200,
+            "cache_read_input_tokens": 900,
+            "cache_creation_input_tokens": 100
+        }));
+        assert_eq!(relayed.input_tokens, Some(1200));
+        assert_eq!(relayed.cache_read_tokens, Some(900));
+        assert_eq!(relayed.cache_write_tokens, Some(100));
+
+        let native = openai_usage(&serde_json::json!({
+            "prompt_tokens": 1200,
+            "prompt_tokens_details": {"cached_tokens": 800}
+        }));
+        assert_eq!(native.cache_read_tokens, Some(800));
+        assert_eq!(native.cache_write_tokens, None);
     }
 }

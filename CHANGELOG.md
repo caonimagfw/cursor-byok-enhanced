@@ -1,9 +1,20 @@
 # Changelog
 
+## 0.2.45 — 2026-12-27
+
+- **修复（清洗只清越界字段并留下标记）**：`sanitize_usage()` 保留字节门槛（上报 token 超过请求字节数时仍整体改用本地估算）；在门槛以内新增逐字段校验，`cache_read_tokens` 或 `cache_write_tokens` 超过 `context_input_tokens` 时只清空越界的那一项。`Usage` 新增 `sanitized` 标记，清洗触发时置真，经迁移 `0011` 写入 `llm_calls.sanitized_usage`（控制台「最近调用」显示「已清洗」）。
+- **修复（虚高锚点提前压缩）**：`ContextUsageAnchor::from_usage()` 把锚点压到 `min(上报值, 本地估算 × 1.5)`，避免通过字节门槛但与真实体量不符的用量在多轮内触发过早压缩。
+- **修复（CJK 估算偏低）**：`estimate_text_tokens()` 改用 `cursor/services/usage.rs` 的权重（ASCII 0.273、非 ASCII 0.55 每 UTF-16 单元），此前字符÷4 对中文低估约 4 倍导致压缩偏晚。
+- **修复（旧副本阈值只计生成的上下文）**：`stale_request_context_over_budget()` 改为只统计规范消息里经 `is_request_context` 判定的 id，用户自写的 `request-context:` 前缀 id 不再计入。
+- **修复（窗口未知时进度条停在零）**：`record_context_tokens()` 在模型与历史检查点都没有窗口时使用 200,000 兜底 `max_tokens`；`context_limit()` 忽略 0。
+- **修复（缓存归因与激活）**：Anthropic 路径核对后已有 system / 最后工具 / 首尾 user 消息的 `cache_control` 断点，未改；OpenAI 兼容路径的 `prompt_cache_key` 不再只对 `gpt*` 模型注入；`openai_usage()` / `responses_usage()` 读取网关转发的 `cache_read_input_tokens` / `cache_creation_input_tokens`。
+- **文档**：修正 0.2.44 旧副本触发描述（`UsageSnapshot` 上报 `estimated_tokens()`，锚点可用时为锚点加尾部估算，否则为完整本地估算）；`ENGINE-CHANGES.md` 增补 5.4 节。
+- 版本号升至 0.2.45。
+
 ## 0.2.44 — 2026-12-26
 
 - **修复（上游异常用量导致上下文瞬间占满）**：部分上游网关返回的缓存读用量可超过请求本身的 token 上限（实测 `claude-fable-5-2` 首轮 77KB 请求返回 `input_tokens=164,349`、`cache_read=131,182`、`cache_write=21,307`）。新增 `provider::sanitize_usage()`：当 `Usage.context_input_tokens` 超过序列化请求的字节长度（token 数不可能大于字节数）时，改用 `estimate_context_tokens()` 的本地估算值，清空缓存字段并按估算值重算 `total_tokens`，同时以 `warning` 记录上报值与本地估算值。清洗在 `ProviderRouter::stream` 调用 `recorder.event()` 之前执行，使 `llm_calls` 记录、控制台缓存命中率统计、`ContextUsageAnchor` 与 Cursor 上下文进度条保持一致；正常用量原样透传。
-- **修复（append-only 请求上下文旧副本长期累积）**：新增 `compaction::stale_request_context_over_budget()`，当除最新一条外的 `request-context:*` 旧副本总 token 数超过模型窗口的 1/5（窗口未知时为 40,000 tokens）时，在 `RunEngine` 中触发既有自动压缩：`partition()` 只保留最新上下文并压缩其余历史，阈值以下普通轮次仍严格 append-only、稳定前缀不受影响。仅由旧副本阈值触发时，`UsageSnapshot` 上报完整本地估算值而非旧副本小计。
+- **修复（append-only 请求上下文旧副本长期累积）**：新增 `compaction::stale_request_context_over_budget()`，当除最新一条外的 `request-context:*` 旧副本总 token 数超过模型窗口的 1/5（窗口未知时为 40,000 tokens）时，在 `RunEngine` 中触发既有自动压缩：`partition()` 只保留最新上下文并压缩其余历史，阈值以下普通轮次仍严格 append-only、稳定前缀不受影响。仅由旧副本阈值触发时，`UsageSnapshot` 上报 `estimated_tokens()`（锚点可用且前缀匹配时为锚点加尾部估算，否则为完整本地估算）。
 - **测试**：`provider` 新增用量清洗单测（正常用量不变、fable 实测数字被本地估算替代）；`run::compaction` 新增旧副本阈值与清洗后小请求不触发压缩单测；`context_budget` 新增旧副本跨阈值触发一次自动压缩并只保留最新上下文的集成测试；`external_api` 缓存用量测试改用与 token 数匹配的请求体。
 - 版本号升至 0.2.44。
 

@@ -87,10 +87,8 @@ impl CheckpointBuilder {
             .token_details
             .as_ref()
             .map(|details| details.max_tokens as u64);
-        let max_tokens = context_limit(self.max_context_tokens, previous);
-        let Some(max_tokens) = max_tokens else {
-            return;
-        };
+        let max_tokens =
+            context_limit(self.max_context_tokens, previous).unwrap_or(FALLBACK_CONTEXT_TOKENS);
         let details = self.base.token_details.get_or_insert_with(Default::default);
         if let Some(used_tokens) = used_tokens {
             details.used_tokens = used_tokens.min(u32::MAX as u64) as u32;
@@ -350,5 +348,31 @@ impl CheckpointBuilder {
 }
 
 fn context_limit(selected: Option<u64>, previous: Option<u64>) -> Option<u64> {
-    selected.or(previous.filter(|tokens| *tokens != 0))
+    selected
+        .filter(|tokens| *tokens != 0)
+        .or(previous.filter(|tokens| *tokens != 0))
+}
+
+/// Window assumed when neither the model nor an earlier checkpoint knows one.
+///
+/// The Cursor gauge stays at zero without a max_tokens, hiding real growth;
+/// an over-estimated window understates the bar, which is safer than hiding it.
+const FALLBACK_CONTEXT_TOKENS: u64 = 200_000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_window_falls_back_instead_of_skipping_the_gauge() {
+        assert_eq!(
+            context_limit(None, None).unwrap_or(FALLBACK_CONTEXT_TOKENS),
+            200_000
+        );
+        assert_eq!(
+            context_limit(Some(0), Some(0)).unwrap_or(FALLBACK_CONTEXT_TOKENS),
+            200_000
+        );
+        assert_eq!(context_limit(Some(128_000), Some(200_000)), Some(128_000));
+    }
 }

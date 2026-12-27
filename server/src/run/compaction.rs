@@ -4,8 +4,8 @@ use std::collections::HashSet;
 
 use crate::model::{
     estimate_context_tokens, estimate_projected_messages_tokens, estimate_text_tokens,
-    is_request_context, CanonicalMessage, ConversationId, ModelSpec, PreparedRun, ProjectedContent,
-    ProjectedMessage, PromptSpec, Role, RunAction, RunId, Usage,
+    is_projected_request_context, is_request_context, CanonicalMessage, ConversationId, ModelSpec,
+    PreparedRun, ProjectedContent, ProjectedMessage, PromptSpec, Role, RunAction, RunId, Usage,
 };
 
 const FALLBACK_CHARS: usize = 12_000;
@@ -54,8 +54,18 @@ impl ContextUsageAnchor {
         if prepared.action == RunAction::Compact || prepared.conversation_id.as_str().is_empty() {
             return None;
         }
+        let reported = usage.context_input_tokens?;
+        // A provider count far above the local prefix estimate is the same
+        // inflation sanitize_usage tolerates below the byte ceiling, and one
+        // such value would trigger premature compaction on every later turn.
+        let local = estimate_context_tokens(&prepared.prompt, prefix);
+        let context_input_tokens = if local == 0 {
+            reported
+        } else {
+            reported.min(local.saturating_mul(3) / 2)
+        };
         Some(Self {
-            context_input_tokens: usage.context_input_tokens?,
+            context_input_tokens,
             prefix: prefix.to_vec(),
             conversation_id: prepared.conversation_id.clone(),
             run_id: prepared.run_id.clone(),
@@ -167,19 +177,24 @@ pub(super) const STALE_REQUEST_CONTEXT_FALLBACK_TOKENS: u64 = 40_000;
 /// Append-only history keeps every changed context copy so earlier turns stay
 /// an exact prefix; copies older than the newest are waste, and once they
 /// exceed a share of the window one compaction reset trims them.
+///
+/// `generated` holds the ids [`is_request_context`] accepted on the canonical
+/// messages: compaction only removes those, so a user-authored message that
+/// merely shares the id prefix must not count toward the threshold.
 pub(super) fn stale_request_context_over_budget(
     prepared: &PreparedRun,
     messages: &[ProjectedMessage],
+    generated: &HashSet<&str>,
 ) -> bool {
-    let Some(latest) = messages
-        .iter()
-        .rposition(|message| message.message_id.starts_with("request-context:"))
-    else {
+    let is_generated = |message: &ProjectedMessage| {
+        is_projected_request_context(message) && generated.contains(message.message_id.as_str())
+    };
+    let Some(latest) = messages.iter().rposition(is_generated) else {
         return false;
     };
     let stale_tokens = messages[..latest]
         .iter()
-        .filter(|message| message.message_id.starts_with("request-context:"))
+        .filter(|message| is_generated(message))
         .map(|message| estimate_projected_messages_tokens(std::slice::from_ref(message)))
         .sum::<u64>();
     let limit = prepared
@@ -400,7 +415,7 @@ mod tests {
             "user",
             Role::User,
             Origin::Runtime,
-            "hello",
+            "x".repeat(2_800_000),
         )];
         let projected = project_messages(&messages).unwrap();
         let prepared = prepared(1_000_000);
@@ -545,8 +560,8 @@ mod tests {
     #[test]
     fn provider_usage_anchor_triggers_after_new_messages_cross_budget() {
         let messages = vec![
-            CanonicalMessage::text("old", Role::User, Origin::Runtime, "old"),
-            CanonicalMessage::text("new", Role::User, Origin::Runtime, "x".repeat(80_000)),
+            CanonicalMessage::text("old", Role::User, Origin::Runtime, "x".repeat(520_000)),
+            CanonicalMessage::text("new", Role::User, Origin::Runtime, "x".repeat(320_000)),
         ];
         let projected = project_messages(&messages).unwrap();
         let prepared = prepared(200_000);
@@ -654,6 +669,14 @@ mod tests {
         }
     }
 
+    fn generated_ids(messages: &[ProjectedMessage]) -> HashSet<&str> {
+        messages
+            .iter()
+            .filter(|message| is_projected_request_context(message))
+            .map(|message| message.message_id.as_str())
+            .collect()
+    }
+
     #[test]
     fn stale_request_context_copies_stay_bounded_by_a_share_of_the_window() {
         let copy = || user("request-context:copy", &"x".repeat(45_000));
@@ -664,17 +687,29 @@ mod tests {
             user("request-context:copy-2", &"x".repeat(45_000)),
             user("u2", "again"),
         ];
-        assert!(!stale_request_context_over_budget(&prepared, &below));
+        assert!(!stale_request_context_over_budget(
+            &prepared,
+            &below,
+            &generated_ids(&below)
+        ));
         let mut above = below.clone();
         above.extend([
             user("request-context:copy-3", &"x".repeat(45_000)),
             user("u3", "now"),
         ]);
-        assert!(stale_request_context_over_budget(&prepared, &above));
+        assert!(stale_request_context_over_budget(
+            &prepared,
+            &above,
+            &generated_ids(&above)
+        ));
 
         let mut unknown_window = prepared.clone();
         unknown_window.model.context_window_tokens = None;
-        assert!(!stale_request_context_over_budget(&unknown_window, &above));
+        assert!(!stale_request_context_over_budget(
+            &unknown_window,
+            &above,
+            &generated_ids(&above)
+        ));
         let mut more = above.clone();
         more.extend([
             user("request-context:copy-4", &"x".repeat(45_000)),
@@ -682,7 +717,27 @@ mod tests {
             user("request-context:copy-5", &"x".repeat(45_000)),
             user("u5", "last"),
         ]);
-        assert!(stale_request_context_over_budget(&unknown_window, &more));
+        assert!(stale_request_context_over_budget(
+            &unknown_window,
+            &more,
+            &generated_ids(&more)
+        ));
+    }
+
+    #[test]
+    fn user_authored_prefix_ids_do_not_count_as_stale_request_context() {
+        let prepared = prepared(100_000);
+        let messages = vec![
+            user("request-context:mine-1", &"x".repeat(45_000)),
+            user("request-context:mine-2", &"x".repeat(45_000)),
+            user("request-context:copy", &"x".repeat(45_000)),
+            user("request-context:mine-3", &"x".repeat(45_000)),
+            user("u1", "hello"),
+        ];
+        let generated: HashSet<&str> = ["request-context:copy"].into_iter().collect();
+        assert!(!stale_request_context_over_budget(
+            &prepared, &messages, &generated
+        ));
     }
 
     #[test]
@@ -707,8 +762,10 @@ mod tests {
             cache_write_tokens: Some(21_307),
             ..Default::default()
         };
+        // The raw count is clamped to the local estimate instead of anchoring
+        // the conversation to an impossible prompt total.
         let raw_anchor = anchor(&prepared, &projected, 164_349);
-        assert!(should_compact(&prepared, &projected, Some(&raw_anchor)));
+        assert!(!should_compact(&prepared, &projected, Some(&raw_anchor)));
 
         let sanitized = crate::provider::sanitize_usage(&request, reported);
         let sanitized_anchor =
@@ -718,6 +775,27 @@ mod tests {
             &projected,
             Some(&sanitized_anchor)
         ));
+    }
+
+    #[test]
+    fn a_plausible_but_inflated_anchor_is_clamped_to_the_local_estimate() {
+        let messages = vec![CanonicalMessage::text(
+            "user",
+            Role::User,
+            Origin::Runtime,
+            "x".repeat(70_000),
+        )];
+        let projected = project_messages(&messages).unwrap();
+        let prepared = prepared(50_000);
+        let local = estimate_context_tokens(&prepared.prompt, &projected);
+        let inflated = local * 3;
+        assert!(
+            inflated > context_budget(50_000),
+            "reproduces early compaction"
+        );
+
+        let clamped = anchor(&prepared, &projected, inflated);
+        assert!(!should_compact(&prepared, &projected, Some(&clamped)));
     }
 
     #[test]
@@ -739,7 +817,10 @@ mod tests {
     #[test]
     fn measured_transient_tails_are_neither_recounted_nor_assumed_persisted() {
         let prepared = prepared(200_000);
-        let persisted = vec![user("user", "hello"), assistant("assistant", "answer")];
+        let persisted = vec![
+            user("user", &"x".repeat(2_600)),
+            assistant("assistant", "answer"),
+        ];
         let sent = super::super::history::user_terminated(
             persisted.clone(),
             "runtime:continue",
